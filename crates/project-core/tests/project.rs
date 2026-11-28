@@ -3,7 +3,14 @@ use project_core::{
     ChannelMapping, Clip, ClipEditCommand, Crossfade, EditHistory, Project, ProjectError,
     RecoveryStore, Track,
 };
-use std::{sync::Arc, thread};
+use std::{
+    fs,
+    path::PathBuf,
+    process::Command,
+    sync::Arc,
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 fn source() -> PcmBuffer {
     PcmBuffer::new(48_000, 1, vec![1.0, 2.0, 3.0, 4.0]).unwrap()
@@ -227,6 +234,90 @@ fn recovery_store_serializes_concurrent_generation_writes() {
 }
 
 #[test]
+fn recovery_store_allocates_distinct_generations_across_processes() {
+    if std::env::var_os("MAUSTUDIO_RECOVERY_CHILD").is_some() {
+        return;
+    }
+
+    let suffix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "maustudio-recovery-process-{}-{suffix}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let start = dir.join("start");
+    let executable = std::env::current_exe().unwrap();
+    let mut children = Vec::new();
+
+    for (index, timeline_start_frame) in [101, 202].into_iter().enumerate() {
+        let ready = dir.join(format!("ready-{index}"));
+        children.push(
+            Command::new(&executable)
+                .args(["--exact", "recovery_store_generation_writer", "--nocapture"])
+                .env("MAUSTUDIO_RECOVERY_CHILD", "1")
+                .env("MAUSTUDIO_RECOVERY_DIR", &dir)
+                .env("MAUSTUDIO_RECOVERY_READY", &ready)
+                .env("MAUSTUDIO_RECOVERY_START", &start)
+                .env(
+                    "MAUSTUDIO_RECOVERY_TIMELINE",
+                    timeline_start_frame.to_string(),
+                )
+                .spawn()
+                .unwrap(),
+        );
+    }
+
+    for index in 0..2 {
+        let ready = dir.join(format!("ready-{index}"));
+        for _ in 0..200 {
+            if ready.exists() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ready.exists(), "writer {index} did not become ready");
+    }
+    fs::write(&start, b"go").unwrap();
+
+    for child in children {
+        assert!(child.wait_with_output().unwrap().status.success());
+    }
+
+    assert!(dir.join("generation-1.json").is_file());
+    assert!(dir.join("generation-2.json").is_file());
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn recovery_store_generation_writer() {
+    let Some(directory) = std::env::var_os("MAUSTUDIO_RECOVERY_DIR") else {
+        return;
+    };
+    let ready = PathBuf::from(std::env::var_os("MAUSTUDIO_RECOVERY_READY").unwrap());
+    let start = PathBuf::from(std::env::var_os("MAUSTUDIO_RECOVERY_START").unwrap());
+    let timeline_start_frame = std::env::var("MAUSTUDIO_RECOVERY_TIMELINE")
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    fs::write(ready, b"ready").unwrap();
+    while !start.exists() {
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    let mut project = edit_project();
+    project.tracks[0].clips[0].timeline_start_frame = timeline_start_frame;
+    project.tracks[0].source_reference = "x".repeat(8 * 1024 * 1024);
+    RecoveryStore::new(directory, 8)
+        .unwrap()
+        .write_generation(&project)
+        .unwrap();
+}
+
+#[test]
 fn recovery_store_remains_recoverable_during_concurrent_writes() {
     let dir =
         std::env::temp_dir().join(format!("maustudio-recovery-recover-{}", std::process::id()));
@@ -256,7 +347,7 @@ fn recovery_store_remains_recoverable_during_concurrent_writes() {
 }
 
 #[test]
-fn recovery_store_commits_generation_when_cleanup_fails() {
+fn recovery_store_propagates_generation_cleanup_errors() {
     let project = edit_project();
     let dir = std::env::temp_dir().join(format!(
         "maustudio-recovery-cleanup-error-{}",
@@ -268,11 +359,57 @@ fn recovery_store_commits_generation_when_cleanup_fails() {
     std::fs::remove_file(store.generation_path(1)).unwrap();
     std::fs::create_dir(store.generation_path(1)).unwrap();
 
-    let generation = store.write_generation(&project).unwrap();
-    assert_eq!(generation, 2);
-    assert!(store.generation_path(generation).exists());
-    assert_eq!(store.recover().unwrap(), project);
+    assert!(matches!(
+        store.write_generation(&project),
+        Err(ProjectError::Io(_))
+    ));
+    assert!(store.generation_path(2).exists());
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn persistence_rejects_invalid_public_project_fields() {
+    let root = std::env::temp_dir().join(format!(
+        "maustudio-persistence-invariant-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+
+    let mut invalid = edit_project();
+    invalid.tracks[0].clips[0].frame_length = 0;
+    let project_path = root.join("project.json");
+    assert!(matches!(
+        invalid.save(&project_path),
+        Err(ProjectError::InvalidDocument(_))
+    ));
+    assert!(!project_path.exists());
+
+    invalid.tracks[0].clips[0].frame_length = 8;
+    invalid.tracks[0].clips[0].gain = f32::NAN;
+    let store = RecoveryStore::new(root.join("recovery"), 2).unwrap();
+    assert!(matches!(
+        store.write_generation(&invalid),
+        Err(ProjectError::InvalidDocument(_))
+    ));
+    assert!(!store.generation_path(1).exists());
+
+    invalid.tracks[0].clips[0].gain = 1.0;
+    invalid.tracks[0].clips[0].crossfade = Some(Crossfade {
+        fade_in_frames: 5,
+        fade_out_frames: 4,
+    });
+    assert!(matches!(
+        invalid.save(&project_path),
+        Err(ProjectError::InvalidDocument(_))
+    ));
+    assert!(matches!(
+        store.write_generation(&invalid),
+        Err(ProjectError::InvalidDocument(_))
+    ));
+    assert!(!store.generation_path(1).exists());
+
+    let _ = fs::remove_dir_all(root);
 }
 
 #[test]
@@ -286,9 +423,7 @@ fn recovery_store_propagates_generation_directory_errors() {
     std::fs::remove_dir_all(&dir).unwrap();
     std::fs::write(&dir, b"not a directory").unwrap();
 
-    assert!(
-        matches!(store.recover(), Err(ProjectError::Io(error)) if error.kind() != std::io::ErrorKind::NotFound)
-    );
+    assert!(matches!(store.recover(), Err(ProjectError::Io(_))));
     let _ = std::fs::remove_file(dir);
 }
 

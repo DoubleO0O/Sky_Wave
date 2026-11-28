@@ -1,15 +1,14 @@
 use audio_core::PcmBuffer;
 use std::{
-    fmt, fs, io,
+    fmt,
+    fs::{self, OpenOptions},
+    io,
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Mutex,
-    },
-    time::{SystemTime, UNIX_EPOCH},
+    sync::atomic::{AtomicU64, Ordering},
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-static RECOVERY_WRITE_LOCK: Mutex<()> = Mutex::new(());
 static TEMP_FILE_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq)]
@@ -286,7 +285,29 @@ impl Project {
             tracks,
         })
     }
+
+    pub fn validate(&self) -> Result<(), ProjectError> {
+        if self.version != 1 {
+            return Err(ProjectError::InvalidDocument("unsupported version".into()));
+        }
+        if self.sample_rate == 0 {
+            return Err(ProjectError::InvalidDocument("invalid sample rate".into()));
+        }
+        for track in &self.tracks {
+            for clip in &track.clips {
+                if clip.frame_length == 0 || !clip.gain.is_finite() {
+                    return Err(ProjectError::InvalidDocument("invalid clip".into()));
+                }
+                if let Some(crossfade) = &clip.crossfade {
+                    validate_crossfade(crossfade, clip.frame_length)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn save(&self, path: &Path) -> Result<(), ProjectError> {
+        self.validate()?;
         let mut tmp = PathBuf::from(path);
         let suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -457,6 +478,34 @@ pub struct RecoveryStore {
     max_generations: usize,
 }
 
+struct RecoveryLock {
+    path: PathBuf,
+}
+
+impl RecoveryLock {
+    fn acquire(directory: &Path) -> io::Result<Self> {
+        let path = directory.join(".recovery.lock");
+        loop {
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(file) => {
+                    drop(file);
+                    return Ok(Self { path });
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+impl Drop for RecoveryLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 impl RecoveryStore {
     pub fn new(
         directory: impl Into<PathBuf>,
@@ -475,9 +524,8 @@ impl RecoveryStore {
     }
 
     pub fn write_generation(&self, project: &Project) -> Result<u64, ProjectError> {
-        let _lock = RECOVERY_WRITE_LOCK
-            .lock()
-            .map_err(|_| ProjectError::InvalidDocument("recovery write lock poisoned".into()))?;
+        project.validate()?;
+        let _lock = RecoveryLock::acquire(&self.directory)?;
         let next = self
             .latest_generation()?
             .unwrap_or(0)
@@ -495,14 +543,12 @@ impl RecoveryStore {
             let _ = fs::remove_file(&tmp);
             return Err(error.into());
         }
-        let _ = self.prune_generations(next);
+        self.prune_generations(next)?;
         Ok(next)
     }
 
     pub fn recover(&self) -> Result<Project, ProjectError> {
-        let _lock = RECOVERY_WRITE_LOCK
-            .lock()
-            .map_err(|_| ProjectError::InvalidDocument("recovery write lock poisoned".into()))?;
+        let _lock = RecoveryLock::acquire(&self.directory)?;
         let mut generations = self.generations()?;
         generations.sort_unstable_by(|a, b| b.cmp(a));
         let mut found = false;
