@@ -33,13 +33,20 @@ function Set-TaskState($State,[string]$Task,[string]$Status,[string]$Note) {
   Save-State $State
 }
 function Invoke-Codex([string]$Worktree,[string]$Prompt,[string]$LogPath,[string]$Mode='write') {
-  $args = @('exec','--cd',$Worktree,'--json','--color','never','--trust')
+  $promptFile = Join-Path $Ops "prompt-$([guid]::NewGuid().ToString('N')).md"
+  Set-Content -LiteralPath $promptFile -Value $Prompt -Encoding UTF8
+  $args = @('exec','--cd',$Worktree,'--json','--color','never','--trust','--ephemeral','--skip-git-repo-check')
   if($Mode -eq 'write') { $args += @('--approve-for-me') }
   else { $args += @('--sandbox','read-only') }
-  $args += $Prompt
+  $args += '-'
   Write-Log "Codex start mode=$Mode path=$Worktree"
-  & codex @args 2>&1 | Tee-Object -FilePath $LogPath
-  $code = $LASTEXITCODE
+  $stdinFile = "$promptFile.stdin"
+  Copy-Item -LiteralPath $promptFile -Destination $stdinFile -Force
+  $errFile = "$LogPath.stderr"
+  $proc = Start-Process -FilePath 'codex' -ArgumentList $args -WorkingDirectory $Worktree -NoNewWindow -PassThru -Wait -RedirectStandardInput $stdinFile -RedirectStandardOutput $LogPath -RedirectStandardError $errFile
+  if(Test-Path $errFile){ Get-Content -LiteralPath $errFile | Add-Content -LiteralPath $LogPath }
+  Remove-Item -Force $promptFile,$stdinFile,$errFile -ErrorAction SilentlyContinue
+  $code = $proc.ExitCode
   Write-Log "Codex exit=$code mode=$Mode path=$Worktree"
   return $code
 }
