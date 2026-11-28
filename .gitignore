@@ -1,7 +1,4 @@
 target/
 .worktrees/
-ops/logs/
-ops/reports/
-ops/locks/
-*.local
-*.tmp
+ops/interrupted/
+ops/prompt-*
