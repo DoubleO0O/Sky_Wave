@@ -13,7 +13,7 @@ New-Item -ItemType Directory -Force -Path $Ops,$Logs,$Reports,$Worktrees | Out-N
 
 function Write-Log([string]$Message) {
   $line = "[$(Get-Date -Format 's')] $Message"
-  $line | Tee-Object -FilePath (Join-Path $Logs 'overnight.log') -Append
+  $line | Tee-Object -FilePath (Join-Path $Logs 'overnight.log') -Append | Out-Null
 }
 function Save-State($State) {
   $State.updated_at = (Get-Date).ToString('o')
@@ -56,14 +56,14 @@ function Invoke-Verify([string]$Worktree,[string]$Task) {
   try {
     "=== $Task verification $(Get-Date -Format o) ===" | Set-Content $vlog -Encoding UTF8
     if(Test-Path 'Cargo.toml') {
-      cargo fmt --all -- --check 2>&1 | Tee-Object -FilePath $vlog -Append
+      cargo fmt --all -- --check 2>&1 | Tee-Object -FilePath $vlog -Append | Out-Null
       if($LASTEXITCODE -ne 0){ return $false }
-      cargo test --workspace 2>&1 | Tee-Object -FilePath $vlog -Append
+      cargo test --workspace 2>&1 | Tee-Object -FilePath $vlog -Append | Out-Null
       if($LASTEXITCODE -ne 0){ return $false }
-      cargo build --workspace 2>&1 | Tee-Object -FilePath $vlog -Append
+      cargo build --workspace 2>&1 | Tee-Object -FilePath $vlog -Append | Out-Null
       if($LASTEXITCODE -ne 0){ return $false }
     }
-    git diff --check 2>&1 | Tee-Object -FilePath $vlog -Append
+    git diff --check 2>&1 | Tee-Object -FilePath $vlog -Append | Out-Null
     if($LASTEXITCODE -ne 0){ return $false }
     return $true
   } finally { Pop-Location }
@@ -86,10 +86,10 @@ function Invoke-Task($State,$Task) {
   $prompt = Get-Content -LiteralPath (Join-Path $Root "tasks\$Task.md") -Raw -Encoding UTF8
   $implLog = Join-Path $Logs "$Task-implement.log"
   $code = Invoke-Codex $wt $prompt $implLog 'write'
-  if($code -ne 0) { Set-TaskState $State $Task 'blocked' "Codex implementation exit $code"; return $false }
+  if($code -ne 0) { Set-TaskState $State $Task 'blocked' "Codex implementation exit $code" | Out-Null; return $false }
   $head = (git -C $wt rev-parse HEAD).Trim()
   $changed = git -C $wt diff --name-only $base $head
-  if([string]::IsNullOrWhiteSpace(($changed -join ''))) { Set-TaskState $State $Task 'blocked' 'Codex produced no diff'; return $false }
+  if([string]::IsNullOrWhiteSpace(($changed -join ''))) { Set-TaskState $State $Task 'blocked' 'Codex produced no diff' | Out-Null; return $false }
   $reviewPrompt = @"
 You are the independent reviewer for Maustudio task '$Task'.
 Read the task contract at D:\Studio\Maustudio\tasks\$Task.md.
@@ -101,18 +101,18 @@ If FAIL, list concrete findings and the smallest required fix.
   $reviewLog = Join-Path $Logs "$Task-review.log"
   $reviewCode = Invoke-Codex $wt $reviewPrompt $reviewLog 'read'
   if($reviewCode -ne 0 -or -not (Select-String -LiteralPath $reviewLog -Pattern 'VERDICT: PASS' -Quiet)) {
-    Set-TaskState $State $Task 'blocked' "Independent review failed; see $reviewLog"
+    Set-TaskState $State $Task 'blocked' "Independent review failed; see $reviewLog" | Out-Null
     return $false
   }
   if(-not (Invoke-Verify $wt $Task)) {
-    Set-TaskState $State $Task 'blocked' "Verification failed; see $Reports\$Task-verification.log"
+    Set-TaskState $State $Task 'blocked' "Verification failed; see $Reports\$Task-verification.log" | Out-Null
     return $false
   }
   git -C $Root merge --no-ff --no-edit $branch | Out-Null
   $merged = (git -C $Root rev-parse HEAD).Trim()
   $State.last_commit = $merged
   $State.next_action = 'next-task'
-  Set-TaskState $State $Task 'completed' "Review PASS; verification PASS; merged $merged"
+  Set-TaskState $State $Task 'completed' "Review PASS; verification PASS; merged $merged" | Out-Null
   git -C $Root worktree remove --force $wt | Out-Null
   Write-Log "Task completed and merged: $Task commit=$merged"
   return $true
