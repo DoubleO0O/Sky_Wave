@@ -1,0 +1,18 @@
+{
+  "project": "Maustudio",
+  "goal": "Windows x64 中文专业音频/MIDI 宿主正式候选",
+  "status": "initializing",
+  "controller": "Antigravity",
+  "executor": "Codex CLI",
+  "root": "D:\\Studio\\Maustudio",
+  "started_at": null,
+  "updated_at": null,
+  "current_task": null,
+  "completed_tasks": [],
+  "blocked_tasks": [],
+  "last_commit": null,
+  "last_verification": null,
+  "next_action": "bootstrap",
+  "formal_candidate": false,
+  "decision_requests": []
+}

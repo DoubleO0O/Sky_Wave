@@ -1,0 +1,151 @@
+param(
+  [int]$MaxHours = 72
+)
+$ErrorActionPreference = 'Stop'
+$Root = 'D:\Studio\Maustudio'
+$Ops = Join-Path $Root 'ops'
+$Logs = Join-Path $Ops 'logs'
+$Reports = Join-Path $Ops 'reports'
+$Worktrees = Join-Path $Root '.worktrees'
+$StatePath = Join-Path $Ops 'RUN-STATE.json'
+$LockPath = Join-Path $Ops 'overnight.lock'
+New-Item -ItemType Directory -Force -Path $Ops,$Logs,$Reports,$Worktrees | Out-Null
+
+function Write-Log([string]$Message) {
+  $line = "[$(Get-Date -Format 's')] $Message"
+  $line | Tee-Object -FilePath (Join-Path $Logs 'overnight.log') -Append
+}
+function Save-State($State) {
+  $State.updated_at = (Get-Date).ToString('o')
+  $tmp = "$StatePath.tmp"
+  $State | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $tmp -Encoding UTF8
+  Move-Item -Force -LiteralPath $tmp -Destination $StatePath
+}
+function Set-TaskState($State,[string]$Task,[string]$Status,[string]$Note) {
+  $State.current_task = $Task
+  $State.last_verification = $Note
+  if($Status -eq 'completed' -and @($State.completed_tasks) -notcontains $Task){
+    $State.completed_tasks = @($State.completed_tasks) + $Task
+  }
+  if($Status -eq 'blocked' -and @($State.blocked_tasks) -notcontains $Task){
+    $State.blocked_tasks = @($State.blocked_tasks) + $Task
+  }
+  Save-State $State
+}
+function Invoke-Codex([string]$Worktree,[string]$Prompt,[string]$LogPath,[string]$Mode='write') {
+  $args = @('exec','--cd',$Worktree,'--json','--color','never','--trust')
+  if($Mode -eq 'write') { $args += @('--sandbox','workspace-write','--approve-for-me') }
+  else { $args += @('--sandbox','read-only') }
+  $args += $Prompt
+  Write-Log "Codex start mode=$Mode path=$Worktree"
+  & codex @args 2>&1 | Tee-Object -FilePath $LogPath
+  $code = $LASTEXITCODE
+  Write-Log "Codex exit=$code mode=$Mode path=$Worktree"
+  return $code
+}
+function Invoke-Verify([string]$Worktree,[string]$Task) {
+  $vlog = Join-Path $Reports "$Task-verification.log"
+  Push-Location $Worktree
+  try {
+    "=== $Task verification $(Get-Date -Format o) ===" | Set-Content $vlog -Encoding UTF8
+    if(Test-Path 'Cargo.toml') {
+      cargo fmt --all -- --check 2>&1 | Tee-Object -FilePath $vlog -Append
+      if($LASTEXITCODE -ne 0){ return $false }
+      cargo test --workspace 2>&1 | Tee-Object -FilePath $vlog -Append
+      if($LASTEXITCODE -ne 0){ return $false }
+      cargo build --workspace 2>&1 | Tee-Object -FilePath $vlog -Append
+      if($LASTEXITCODE -ne 0){ return $false }
+    }
+    git diff --check 2>&1 | Tee-Object -FilePath $vlog -Append
+    if($LASTEXITCODE -ne 0){ return $false }
+    return $true
+  } finally { Pop-Location }
+}
+function Invoke-Task($State,$Task) {
+  $branch = "auto/$Task"
+  $wt = Join-Path $Worktrees $Task
+  $base = (git -C $Root rev-parse main).Trim()
+  if(Test-Path (Join-Path $wt '.git')) {
+    Write-Log "Reusing worktree $wt"
+  } else {
+    if(git -C $Root show-ref --verify --quiet "refs/heads/$branch") {
+      git -C $Root branch -D $branch | Out-Null
+    }
+    git -C $Root worktree add -B $branch $wt $base | Out-Null
+  }
+  $State.current_task = $Task
+  $State.next_action = "implement:$Task"
+  Save-State $State
+  $prompt = Get-Content -LiteralPath (Join-Path $Root "tasks\$Task.md") -Raw -Encoding UTF8
+  $implLog = Join-Path $Logs "$Task-implement.log"
+  $code = Invoke-Codex $wt $prompt $implLog 'write'
+  if($code -ne 0) { Set-TaskState $State $Task 'blocked' "Codex implementation exit $code"; return $false }
+  $head = (git -C $wt rev-parse HEAD).Trim()
+  $changed = git -C $wt diff --name-only $base $head
+  if([string]::IsNullOrWhiteSpace(($changed -join ''))) { Set-TaskState $State $Task 'blocked' 'Codex produced no diff'; return $false }
+  $reviewPrompt = @"
+You are the independent reviewer for Maustudio task '$Task'.
+Read the task contract at D:\Studio\Maustudio\tasks\$Task.md.
+Review the diff from commit $base to HEAD in this worktree. Do not modify files.
+Check scope, correctness, tests, Rust safety, deterministic behavior, and whether the task is genuinely ready to merge.
+At the end print exactly one line: VERDICT: PASS or VERDICT: FAIL.
+If FAIL, list concrete findings and the smallest required fix.
+"@
+  $reviewLog = Join-Path $Logs "$Task-review.log"
+  $reviewCode = Invoke-Codex $wt $reviewPrompt $reviewLog 'read'
+  if($reviewCode -ne 0 -or -not (Select-String -LiteralPath $reviewLog -Pattern 'VERDICT: PASS' -Quiet)) {
+    Set-TaskState $State $Task 'blocked' "Independent review failed; see $reviewLog"
+    return $false
+  }
+  if(-not (Invoke-Verify $wt $Task)) {
+    Set-TaskState $State $Task 'blocked' "Verification failed; see $Reports\$Task-verification.log"
+    return $false
+  }
+  git -C $Root merge --no-ff --no-edit $branch | Out-Null
+  $merged = (git -C $Root rev-parse HEAD).Trim()
+  $State.last_commit = $merged
+  $State.next_action = 'next-task'
+  Set-TaskState $State $Task 'completed' "Review PASS; verification PASS; merged $merged"
+  git -C $Root worktree remove --force $wt | Out-Null
+  Write-Log "Task completed and merged: $Task commit=$merged"
+  return $true
+}
+
+if(Test-Path $LockPath) {
+  try {
+    $old = Get-Content $LockPath -Raw | ConvertFrom-Json
+    if(Get-Process -Id ([int]$old.pid) -ErrorAction SilentlyContinue) { Write-Log "Another overnight controller is running pid=$($old.pid)"; exit 2 }
+  } catch {}
+  Remove-Item -Force $LockPath -ErrorAction SilentlyContinue
+}
+@{pid=$PID; started_at=(Get-Date).ToString('o')} | ConvertTo-Json | Set-Content $LockPath -Encoding UTF8
+try {
+  $started = Get-Date
+  $state = Get-Content $StatePath -Raw -Encoding UTF8 | ConvertFrom-Json
+  $state.status = 'running'
+  $state.started_at = if($state.started_at){$state.started_at}else{(Get-Date).ToString('o')}
+  Save-State $state
+  $tasks = @('bootstrap','m0-audio-project','m1-realtime-audio','m2-edit-recovery','m3-midi','m4-mixing','m5-vst3','m6-desktop-ui','m7-release')
+  foreach($task in $tasks) {
+    if(@($state.completed_tasks) -contains $task) { continue }
+    if(((Get-Date)-$started).TotalHours -ge $MaxHours) { Write-Log "Maximum runtime reached"; break }
+    Write-Log "Starting task $task"
+    if(-not (Invoke-Task $state $task)) { Write-Log "Task blocked; freezing controller: $task"; break }
+  }
+  $remaining = @($tasks | Where-Object { @($state.completed_tasks) -notcontains $_ })
+  if($remaining.Count -eq 0) {
+    $state.status = 'formal-candidate-pending-independent-acceptance'
+    $state.formal_candidate = $true
+    $state.next_action = 'independent-release-acceptance'
+  } elseif($state.status -eq 'running') {
+    $state.status = 'blocked'
+  }
+  Save-State $state
+  Write-Log "Controller stopped status=$($state.status) completed=$(@($state.completed_tasks).Count) remaining=$($remaining.Count)"
+} catch {
+  Write-Log "FATAL $($_.Exception.Message)"
+  try { $state.status='blocked'; $state.next_action='inspect-controller-error'; Save-State $state } catch {}
+  exit 1
+} finally {
+  Remove-Item -Force $LockPath -ErrorAction SilentlyContinue
+}
