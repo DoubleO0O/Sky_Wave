@@ -3,9 +3,11 @@ use std::{
     fmt, fs, io,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
-    thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
+
+#[cfg(not(windows))]
+use std::{thread, time::Duration};
 
 static TEMP_FILE_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -477,21 +479,56 @@ pub struct RecoveryStore {
 }
 
 struct RecoveryLock {
+    #[cfg(not(windows))]
     path: PathBuf,
+    #[cfg(windows)]
+    handle: *mut std::ffi::c_void,
 }
 
 impl RecoveryLock {
     fn acquire(directory: &Path) -> io::Result<Self> {
-        let path = directory.join(".recovery.lock");
-        loop {
-            match fs::create_dir(&path) {
-                Ok(()) => {
-                    return Ok(Self { path });
+        #[cfg(windows)]
+        {
+            let name = recovery_mutex_name(directory)?;
+            let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+            if handle.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+
+            match unsafe { WaitForSingleObject(handle, INFINITE) } {
+                WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Self { handle }),
+                WAIT_FAILED => {
+                    let error = io::Error::last_os_error();
+                    unsafe {
+                        CloseHandle(handle);
+                    }
+                    Err(error)
                 }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    thread::sleep(Duration::from_millis(5));
+                result => {
+                    unsafe {
+                        CloseHandle(handle);
+                    }
+                    Err(io::Error::new(
+                        io::ErrorKind::Other,
+                        format!("WaitForSingleObject returned {result:#x}"),
+                    ))
                 }
-                Err(error) => return Err(error),
+            }
+        }
+
+        #[cfg(not(windows))]
+        {
+            let path = directory.join(".recovery.lock");
+            loop {
+                match fs::create_dir(&path) {
+                    Ok(()) => {
+                        return Ok(Self { path });
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => return Err(error),
+                }
             }
         }
     }
@@ -499,6 +536,13 @@ impl RecoveryLock {
 
 impl Drop for RecoveryLock {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        unsafe {
+            ReleaseMutex(self.handle);
+            CloseHandle(self.handle);
+        }
+
+        #[cfg(not(windows))]
         let _ = fs::remove_dir(&self.path);
     }
 }
@@ -602,6 +646,23 @@ impl RecoveryStore {
     }
 }
 
+#[cfg(windows)]
+fn recovery_mutex_name(directory: &Path) -> io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let normalized = fs::canonicalize(directory)?;
+    // Hash the canonical path into a fixed-length kernel object name.
+    let mut hash = 0xcbf29ce484222325u64;
+    for unit in normalized.as_os_str().encode_wide() {
+        for byte in unit.to_le_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    }
+    let name = format!("Local\\MaustudioRecovery-{hash:016x}");
+    Ok(name.encode_utf16().chain(Some(0)).collect())
+}
+
 #[cfg(not(windows))]
 fn atomic_replace(from: &Path, to: &Path) -> io::Result<()> {
     fs::rename(from, to)
@@ -632,8 +693,25 @@ fn atomic_replace(from: &Path, to: &Path) -> io::Result<()> {
 #[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    fn CreateMutexW(
+        mutex_attributes: *const std::ffi::c_void,
+        initial_owner: i32,
+        name: *const u16,
+    ) -> *mut std::ffi::c_void;
+    fn WaitForSingleObject(handle: *mut std::ffi::c_void, milliseconds: u32) -> u32;
+    fn ReleaseMutex(handle: *mut std::ffi::c_void) -> i32;
+    fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
     fn MoveFileExW(existing_file_name: *const u16, new_file_name: *const u16, flags: u32) -> i32;
 }
+
+#[cfg(windows)]
+const WAIT_OBJECT_0: u32 = 0x0000_0000;
+#[cfg(windows)]
+const WAIT_ABANDONED: u32 = 0x0000_0080;
+#[cfg(windows)]
+const WAIT_FAILED: u32 = 0xffff_ffff;
+#[cfg(windows)]
+const INFINITE: u32 = 0xffff_ffff;
 
 #[cfg(test)]
 mod tests {
@@ -653,6 +731,31 @@ mod tests {
         assert!(atomic_replace(&source, &destination).is_err());
         assert_eq!(Project::load(&destination).unwrap(), project);
         let _ = fs::remove_dir_all(directory);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recovery_mutex_name_is_stable_and_directory_scoped() {
+        let root = std::env::temp_dir().join(format!(
+            "maustudio-recovery-mutex-name-{}",
+            std::process::id()
+        ));
+        let first = root.join("first");
+        let second = root.join("second");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+
+        assert_eq!(
+            recovery_mutex_name(&first).unwrap(),
+            recovery_mutex_name(&first).unwrap()
+        );
+        assert_ne!(
+            recovery_mutex_name(&first).unwrap(),
+            recovery_mutex_name(&second).unwrap()
+        );
+
+        let _ = fs::remove_dir_all(root);
     }
 }
 
