@@ -17,6 +17,165 @@ pub struct Clip {
     pub frame_length: usize,
     pub gain: f32,
     pub channel_mapping: ChannelMapping,
+    pub crossfade: Option<Crossfade>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Crossfade {
+    pub fade_in_frames: usize,
+    pub fade_out_frames: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClipEditCommand {
+    Move {
+        track_id: String,
+        clip_id: String,
+        timeline_start_frame: usize,
+    },
+    Trim {
+        track_id: String,
+        clip_id: String,
+        source_start_frame: usize,
+        frame_length: usize,
+    },
+    Gain {
+        track_id: String,
+        clip_id: String,
+        gain: f32,
+    },
+    Crossfade {
+        track_id: String,
+        clip_id: String,
+        crossfade: Option<Crossfade>,
+    },
+}
+
+impl ClipEditCommand {
+    pub fn move_clip(
+        track_id: impl Into<String>,
+        clip_id: impl Into<String>,
+        timeline_start_frame: usize,
+    ) -> Self {
+        Self::Move {
+            track_id: track_id.into(),
+            clip_id: clip_id.into(),
+            timeline_start_frame,
+        }
+    }
+    pub fn trim_clip(
+        track_id: impl Into<String>,
+        clip_id: impl Into<String>,
+        source_start_frame: usize,
+        frame_length: usize,
+    ) -> Self {
+        Self::Trim {
+            track_id: track_id.into(),
+            clip_id: clip_id.into(),
+            source_start_frame,
+            frame_length,
+        }
+    }
+    pub fn set_gain(track_id: impl Into<String>, clip_id: impl Into<String>, gain: f32) -> Self {
+        Self::Gain {
+            track_id: track_id.into(),
+            clip_id: clip_id.into(),
+            gain,
+        }
+    }
+    pub fn set_crossfade(
+        track_id: impl Into<String>,
+        clip_id: impl Into<String>,
+        crossfade: Option<Crossfade>,
+    ) -> Self {
+        Self::Crossfade {
+            track_id: track_id.into(),
+            clip_id: clip_id.into(),
+            crossfade,
+        }
+    }
+
+    pub fn apply(&self, project: &Project) -> Result<Project, ProjectError> {
+        let (track_id, clip_id) = self.target();
+        let mut edited = project.clone();
+        let track = edited
+            .tracks
+            .iter_mut()
+            .find(|track| track.id == track_id)
+            .ok_or_else(|| ProjectError::InvalidDocument("track not found".into()))?;
+        let clip = track
+            .clips
+            .iter_mut()
+            .find(|clip| clip.id == clip_id)
+            .ok_or_else(|| ProjectError::InvalidDocument("clip not found".into()))?;
+        match self {
+            Self::Move {
+                timeline_start_frame,
+                ..
+            } => {
+                clip.timeline_start_frame = *timeline_start_frame;
+            }
+            Self::Trim {
+                source_start_frame,
+                frame_length,
+                ..
+            } => {
+                if *frame_length == 0 {
+                    return Err(ProjectError::InvalidDocument("invalid trim length".into()));
+                }
+                if let Some(crossfade) = &clip.crossfade {
+                    validate_crossfade(crossfade, *frame_length)?;
+                }
+                clip.source_start_frame = *source_start_frame;
+                clip.frame_length = *frame_length;
+            }
+            Self::Gain { gain, .. } => {
+                if !gain.is_finite() {
+                    return Err(ProjectError::InvalidDocument("invalid gain".into()));
+                }
+                clip.gain = *gain;
+            }
+            Self::Crossfade { crossfade, .. } => {
+                if let Some(crossfade) = crossfade {
+                    validate_crossfade(crossfade, clip.frame_length)?;
+                }
+                clip.crossfade = crossfade.clone();
+            }
+        }
+        Ok(edited)
+    }
+
+    fn target(&self) -> (&str, &str) {
+        match self {
+            Self::Move {
+                track_id, clip_id, ..
+            }
+            | Self::Trim {
+                track_id, clip_id, ..
+            }
+            | Self::Gain {
+                track_id, clip_id, ..
+            }
+            | Self::Crossfade {
+                track_id, clip_id, ..
+            } => (track_id, clip_id),
+        }
+    }
+}
+
+pub type EditCommand = ClipEditCommand;
+
+fn validate_crossfade(crossfade: &Crossfade, frame_length: usize) -> Result<(), ProjectError> {
+    if crossfade
+        .fade_in_frames
+        .checked_add(crossfade.fade_out_frames)
+        .is_none_or(|total| total > frame_length)
+    {
+        return Err(ProjectError::InvalidDocument(
+            "crossfade exceeds clip".into(),
+        ));
+    }
+    Ok(())
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct Track {
@@ -65,6 +224,7 @@ impl Clip {
             frame_length,
             gain,
             channel_mapping,
+            crossfade: None,
         })
     }
     pub fn render_into(
@@ -153,7 +313,14 @@ impl Project {
                 })
                 .collect()
         }
-        let tracks = self.tracks.iter().map(|t| { let clips = t.clips.iter().map(|c| format!(r#"{{"id":"{}","source_start":{},"timeline_start":{},"length":{},"gain":{},"channel_mapping":"mono_to_mono"}}"#, esc(&c.id), c.source_start_frame, c.timeline_start_frame, c.frame_length, c.gain)).collect::<Vec<_>>().join(","); format!(r#"{{"id":"{}","source_reference":"{}","clips":[{}]}}"#, esc(&t.id), esc(&t.source_reference), clips) }).collect::<Vec<_>>().join(",");
+        let tracks = self.tracks.iter().map(|t| { let clips = t.clips.iter().map(|c| {
+            let crossfade = c
+                .crossfade
+                .as_ref()
+                .map(|f| format!(r#","crossfade":{{"fade_in":{},"fade_out":{}}}"#, f.fade_in_frames, f.fade_out_frames))
+                .unwrap_or_default();
+            format!(r#"{{"id":"{}","source_start":{},"timeline_start":{},"length":{},"gain":{},"channel_mapping":"mono_to_mono"{}}}"#, esc(&c.id), c.source_start_frame, c.timeline_start_frame, c.frame_length, c.gain, crossfade)
+        }).collect::<Vec<_>>().join(","); format!(r#"{{"id":"{}","source_reference":"{}","clips":[{}]}}"#, esc(&t.id), esc(&t.source_reference), clips) }).collect::<Vec<_>>().join(",");
         format!(
             r#"{{"version":{},"sample_rate":{},"tracks":[{}]}}"#,
             self.version, self.sample_rate, tracks
@@ -173,6 +340,199 @@ impl Project {
             .map(parse_track)
             .collect::<Result<Vec<_>, _>>()?;
         Project::new(sample_rate, tracks)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct HistoryEntry {
+    command: ClipEditCommand,
+    before: Project,
+    after: Project,
+}
+
+#[derive(Debug, Clone)]
+pub struct EditHistory {
+    current: Project,
+    undo: Vec<HistoryEntry>,
+    redo: Vec<HistoryEntry>,
+    limit: usize,
+}
+
+impl EditHistory {
+    pub fn new(project: Project, limit: usize) -> Self {
+        Self {
+            current: project,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            limit,
+        }
+    }
+
+    pub fn current(&self) -> &Project {
+        &self.current
+    }
+
+    pub fn execute(&mut self, command: ClipEditCommand) -> Result<&Project, ProjectError> {
+        let after = command.apply(&self.current)?;
+        let before = self.current.clone();
+        if self.limit > 0 {
+            if let Some(last) = self.undo.last_mut() {
+                if can_coalesce(&last.command, &command) {
+                    last.after = after.clone();
+                    last.command = command;
+                    self.current = after;
+                    self.redo.clear();
+                    return Ok(&self.current);
+                }
+            }
+            self.undo.push(HistoryEntry {
+                command,
+                before,
+                after: after.clone(),
+            });
+            if self.undo.len() > self.limit {
+                self.undo.remove(0);
+            }
+        }
+        self.current = after;
+        self.redo.clear();
+        Ok(&self.current)
+    }
+
+    pub fn undo(&mut self) -> Option<&Project> {
+        let entry = self.undo.pop()?;
+        self.current = entry.before.clone();
+        self.redo.push(entry);
+        Some(&self.current)
+    }
+
+    pub fn redo(&mut self) -> Option<&Project> {
+        let entry = self.redo.pop()?;
+        self.current = entry.after.clone();
+        self.undo.push(entry);
+        if self.undo.len() > self.limit {
+            self.undo.remove(0);
+        }
+        Some(&self.current)
+    }
+
+    pub fn undo_depth(&self) -> usize {
+        self.undo.len()
+    }
+
+    pub fn redo_depth(&self) -> usize {
+        self.redo.len()
+    }
+}
+
+fn can_coalesce(previous: &ClipEditCommand, next: &ClipEditCommand) -> bool {
+    match (previous, next) {
+        (
+            ClipEditCommand::Gain {
+                track_id: previous_track,
+                clip_id: previous_clip,
+                ..
+            },
+            ClipEditCommand::Gain {
+                track_id: next_track,
+                clip_id: next_clip,
+                ..
+            },
+        ) => previous_track == next_track && previous_clip == next_clip,
+        _ => false,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RecoveryStore {
+    directory: PathBuf,
+    max_generations: usize,
+}
+
+impl RecoveryStore {
+    pub fn new(
+        directory: impl Into<PathBuf>,
+        max_generations: usize,
+    ) -> Result<Self, ProjectError> {
+        let directory = directory.into();
+        fs::create_dir_all(&directory)?;
+        Ok(Self {
+            directory,
+            max_generations: max_generations.max(1),
+        })
+    }
+
+    pub fn generation_path(&self, generation: u64) -> PathBuf {
+        self.directory.join(format!("generation-{generation}.json"))
+    }
+
+    pub fn write_generation(&self, project: &Project) -> Result<u64, ProjectError> {
+        let next = self
+            .latest_generation()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| ProjectError::InvalidDocument("generation overflow".into()))?;
+        let path = self.generation_path(next);
+        let mut tmp = path.clone();
+        tmp.set_extension(format!("tmp-{}", std::process::id()));
+        fs::write(&tmp, project.to_json())?;
+        if let Err(error) = fs::rename(&tmp, &path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(error.into());
+        }
+        self.prune_generations(next);
+        Ok(next)
+    }
+
+    pub fn recover(&self) -> Result<Project, ProjectError> {
+        let mut generations = self.generations();
+        generations.sort_unstable_by(|a, b| b.cmp(a));
+        let mut found = false;
+        for generation in generations {
+            found = true;
+            if let Ok(project) = Project::load(&self.generation_path(generation)) {
+                return Ok(project);
+            }
+        }
+        if found {
+            Err(ProjectError::InvalidDocument(
+                "no valid recovery generation".into(),
+            ))
+        } else {
+            Err(ProjectError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                "no recovery generation",
+            )))
+        }
+    }
+
+    fn latest_generation(&self) -> Option<u64> {
+        self.generations().into_iter().max()
+    }
+
+    fn generations(&self) -> Vec<u64> {
+        let Ok(entries) = fs::read_dir(&self.directory) else {
+            return Vec::new();
+        };
+        entries
+            .filter_map(Result::ok)
+            .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+            .filter_map(|name| {
+                name.strip_prefix("generation-")?
+                    .strip_suffix(".json")?
+                    .parse()
+                    .ok()
+            })
+            .collect()
+    }
+
+    fn prune_generations(&self, latest: u64) {
+        let minimum = latest.saturating_sub(self.max_generations as u64 - 1);
+        for generation in self.generations() {
+            if generation < minimum {
+                let _ = fs::remove_file(self.generation_path(generation));
+            }
+        }
     }
 }
 
@@ -253,14 +613,23 @@ fn parse_track(v: &Json) -> JResult<Track> {
                     "unsupported channel mapping".into(),
                 ));
             }
-            Clip::new(
+            let mut clip = Clip::new(
                 c.string("id")?.to_owned(),
                 c.usize("source_start")?,
                 c.usize("timeline_start")?,
                 c.usize("length")?,
                 c.f32("gain")?,
                 ChannelMapping::MonoToMono,
-            )
+            )?;
+            if let Ok(crossfade) = c.field("crossfade") {
+                let crossfade = Crossfade {
+                    fade_in_frames: crossfade.usize("fade_in")?,
+                    fade_out_frames: crossfade.usize("fade_out")?,
+                };
+                validate_crossfade(&crossfade, clip.frame_length)?;
+                clip.crossfade = Some(crossfade);
+            }
+            Ok(clip)
         })
         .collect::<JResult<Vec<_>>>()?;
     Ok(Track::new(id, clips, source))
