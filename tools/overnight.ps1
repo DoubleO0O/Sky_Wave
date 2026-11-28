@@ -34,7 +34,7 @@ function Set-TaskState($State,[string]$Task,[string]$Status,[string]$Note) {
 }
 function Invoke-Codex([string]$Worktree,[string]$Prompt,[string]$LogPath,[string]$Mode='write') {
   $args = @('exec','--cd',$Worktree,'--json','--color','never','--trust')
-  if($Mode -eq 'write') { $args += @('--sandbox','workspace-write','--approve-for-me') }
+  if($Mode -eq 'write') { $args += @('--approve-for-me') }
   else { $args += @('--sandbox','read-only') }
   $args += $Prompt
   Write-Log "Codex start mode=$Mode path=$Worktree"
