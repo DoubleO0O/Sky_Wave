@@ -15,6 +15,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "midi-core"
+version = "0.1.0"
+
+[[package]]
 name = "project-core"
 version = "0.1.0"
 dependencies = [
