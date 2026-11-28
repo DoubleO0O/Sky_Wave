@@ -58,3 +58,29 @@ fn start_requires_stopped_stream() {
         Err(AudioError::AlreadyRunning)
     ));
 }
+
+#[test]
+fn rejects_buffer_length_overflow() {
+    let requested = AudioConfig::new(48_000, u16::MAX, usize::MAX).unwrap();
+    let mut stream = DummyAudioDevice::available().open(requested).unwrap();
+    assert!(matches!(
+        stream.start(&mut |_| {}),
+        Err(AudioError::InvalidBufferPeriod)
+    ));
+    assert_eq!(stream.state(), StreamState::Stopped);
+    assert!(!stream.callback_is_owned());
+}
+
+#[test]
+fn callback_panic_cleans_up_stream_state() {
+    let mut stream = DummyAudioDevice::available().open(config()).unwrap();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        stream.start(&mut |_| panic!("callback failure")).unwrap();
+    }));
+
+    assert!(result.is_err());
+    assert_eq!(stream.state(), StreamState::Stopped);
+    assert!(!stream.callback_is_owned());
+    assert_eq!(stream.completed_callbacks(), 0);
+    stream.start(&mut |_| {}).unwrap();
+}

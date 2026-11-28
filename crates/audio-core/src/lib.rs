@@ -129,13 +129,29 @@ impl AudioStream for DummyAudioStream {
         if self.callback_owned {
             return Err(AudioError::CallbackInUse);
         }
+        let buffer_len = self
+            .config
+            .buffer_period_frames
+            .checked_mul(self.config.channels as usize)
+            .ok_or(AudioError::InvalidBufferPeriod)?;
+        let mut buffer = vec![0.0; buffer_len];
+
         self.callback_owned = true;
         self.state = StreamState::Running;
-        let mut buffer =
-            vec![0.0; self.config.buffer_period_frames * self.config.channels as usize];
-        callback(&mut buffer);
-        self.completed_callbacks += 1;
-        Ok(())
+        let callback_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            callback(&mut buffer);
+        }));
+        match callback_result {
+            Ok(()) => {
+                self.completed_callbacks += 1;
+                Ok(())
+            }
+            Err(payload) => {
+                self.state = StreamState::Stopped;
+                self.callback_owned = false;
+                std::panic::resume_unwind(payload);
+            }
+        }
     }
     fn stop(&mut self) -> Result<(), AudioError> {
         self.state = StreamState::Stopped;
