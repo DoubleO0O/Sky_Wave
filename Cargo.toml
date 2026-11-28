@@ -1,0 +1,14 @@
+﻿[workspace]
+members = [
+    "crates/audio-core",
+    "crates/project-core",
+    "crates/host-app",
+]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+license = "UNLICENSED"
+
+[workspace.dependencies]
