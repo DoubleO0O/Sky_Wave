@@ -1,5 +1,7 @@
 param(
-  [int]$MaxHours = 72
+  [int]$MaxHours = 72,
+  [int]$CodexTimeoutMinutes = 30,
+  [int]$CodexRetryCount = 2
 )
 $ErrorActionPreference = 'Stop'
 $Root = 'D:\Studio\Maustudio'
@@ -39,18 +41,43 @@ function Invoke-Codex([string]$Worktree,[string]$Prompt,[string]$LogPath,[string
   if($Mode -eq 'write') { $args += @('--approve-for-me') }
   else { $args += @('--sandbox','read-only') }
   $args += '-'
-  Write-Log "Codex start mode=$Mode path=$Worktree"
   $stdinFile = "$promptFile.stdin"
   Copy-Item -LiteralPath $promptFile -Destination $stdinFile -Force
   $runLog = "$LogPath.run-$([guid]::NewGuid().ToString('N'))"
   $errFile = "$runLog.stderr"
-  $proc = Start-Process -FilePath 'codex' -ArgumentList $args -WorkingDirectory $Worktree -NoNewWindow -PassThru -Wait -RedirectStandardInput $stdinFile -RedirectStandardOutput $runLog -RedirectStandardError $errFile
-  if(Test-Path $runLog){ Get-Content -LiteralPath $runLog | Add-Content -LiteralPath $LogPath }
-  if(Test-Path $errFile){ Get-Content -LiteralPath $errFile | Add-Content -LiteralPath $LogPath }
-  Remove-Item -Force $promptFile,$stdinFile,$runLog,$errFile -ErrorAction SilentlyContinue
-  $code = $proc.ExitCode
-  Write-Log "Codex exit=$code mode=$Mode path=$Worktree"
-  return $code
+  $timeoutMs = [Math]::Max(1, $CodexTimeoutMinutes) * 60 * 1000
+  $attempts = [Math]::Max(0, $CodexRetryCount) + 1
+  try {
+    for($attempt = 1; $attempt -le $attempts; $attempt++) {
+      Write-Log "Codex start attempt=$attempt/$attempts mode=$Mode path=$Worktree"
+      $proc = Start-Process -FilePath 'codex' -ArgumentList $args -WorkingDirectory $Worktree -NoNewWindow -PassThru -RedirectStandardInput $stdinFile -RedirectStandardOutput $runLog -RedirectStandardError $errFile
+      $completed = $proc.WaitForExit($timeoutMs)
+      if(-not $completed) {
+        Write-Log "Codex timeout attempt=$attempt/$attempts path=$Worktree"
+        & taskkill.exe /PID $proc.Id /T /F 2>&1 | Add-Content -LiteralPath $LogPath
+        $proc.WaitForExit(5000)
+        $code = 124
+      } else {
+        $code = $proc.ExitCode
+      }
+      if(Test-Path $runLog){ Get-Content -LiteralPath $runLog | Add-Content -LiteralPath $LogPath }
+      if(Test-Path $errFile){ Get-Content -LiteralPath $errFile | Add-Content -LiteralPath $LogPath }
+      Remove-Item -Force $runLog,$errFile -ErrorAction SilentlyContinue
+      if($code -eq 0) {
+        Write-Log "Codex exit=$code mode=$Mode path=$Worktree"
+        return 0
+      }
+      if($attempt -lt $attempts) {
+        $delay = [Math]::Min(60, 5 * $attempt)
+        Write-Log "Codex retrying after exit=$code delay=${delay}s path=$Worktree"
+        Start-Sleep -Seconds $delay
+      }
+    }
+    Write-Log "Codex exhausted retries mode=$Mode path=$Worktree"
+    return $code
+  } finally {
+    Remove-Item -Force $promptFile,$stdinFile,$runLog,$errFile -ErrorAction SilentlyContinue
+  }
 }
 function Invoke-Verify([string]$Worktree,[string]$Task) {
   $vlog = Join-Path $Reports "$Task-verification.log"
