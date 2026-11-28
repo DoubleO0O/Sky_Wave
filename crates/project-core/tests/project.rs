@@ -34,3 +34,49 @@ fn project_roundtrip_and_malformed_rejection_preserves_document() {
     ));
     let _ = std::fs::remove_file(path);
 }
+
+#[test]
+fn roundtrip_preserves_multiple_tracks_empty_clips_and_escaped_strings() {
+    let project = Project::new(
+        48_000,
+        vec![
+            Track::new(
+                "track \"one\"",
+                vec![
+                    Clip::new("a\\b", 0, 0, 1, 0.5, ChannelMapping::MonoToMono).unwrap(),
+                    Clip::new("second", 1, 2, 1, 1.0, ChannelMapping::MonoToMono).unwrap(),
+                ],
+                "source\none.wav",
+            ),
+            Track::new("empty", vec![], ""),
+        ],
+    )
+    .unwrap();
+    let path =
+        std::env::temp_dir().join(format!("maustudio-roundtrip-{}.json", std::process::id()));
+    project.save(&path).unwrap();
+    assert_eq!(Project::load(&path).unwrap(), project);
+    project.save(&path).unwrap();
+    assert_eq!(Project::load(&path).unwrap(), project);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn rejects_wrong_version_and_trailing_json() {
+    let path = std::env::temp_dir().join(format!("maustudio-invalid-{}.json", std::process::id()));
+    std::fs::write(&path, br#"{"version":2,"sample_rate":48000,"tracks":[]}"#).unwrap();
+    assert!(matches!(
+        Project::load(&path),
+        Err(ProjectError::InvalidDocument(_))
+    ));
+    std::fs::write(
+        &path,
+        br#"{"version":1,"sample_rate":48000,"tracks":[]} trailing"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        Project::load(&path),
+        Err(ProjectError::InvalidDocument(_))
+    ));
+    let _ = std::fs::remove_file(path);
+}

@@ -11,3 +11,9 @@ fn wav_header_and_data_are_consistent() {
     assert_eq!(bytes.len(), 44 + 8);
     assert_eq!(f32::from_le_bytes(bytes[44..48].try_into().unwrap()), 0.25);
 }
+
+#[test]
+fn rejects_wav_size_and_rate_overflow() {
+    assert!(write_wav_f32(u32::MAX, u16::MAX, &[]).is_err());
+    assert!(write_wav_f32(48_000, 2, &[0.0]).is_err());
+}
