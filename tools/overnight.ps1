@@ -56,8 +56,10 @@ function Invoke-Verify([string]$Worktree,[string]$Task) {
   try {
     "=== $Task verification $(Get-Date -Format o) ===" | Set-Content $vlog -Encoding UTF8
     if(Test-Path 'Cargo.toml') {
-      $oldTarget = $env:CARGO_TARGET_DIR
-      $env:CARGO_TARGET_DIR = Join-Path $Ops "target-$Task"
+             $oldTarget = $env:CARGO_TARGET_DIR
+       $oldErrorAction = $ErrorActionPreference
+             $env:CARGO_TARGET_DIR = Join-Path $Ops "target-$Task"
+       $ErrorActionPreference = 'Continue'
       try {
         cargo fmt --all -- --check 2>&1 | Tee-Object -FilePath $vlog -Append | Out-Null
         if($LASTEXITCODE -ne 0){ return $false }
@@ -65,7 +67,10 @@ function Invoke-Verify([string]$Worktree,[string]$Task) {
         if($LASTEXITCODE -ne 0){ return $false }
         cargo build --workspace --offline 2>&1 | Tee-Object -FilePath $vlog -Append | Out-Null
         if($LASTEXITCODE -ne 0){ return $false }
-      } finally { $env:CARGO_TARGET_DIR = $oldTarget }
+      } finally {
+         $env:CARGO_TARGET_DIR = $oldTarget
+                  $ErrorActionPreference = $oldErrorAction
+       }
     }
     git diff --check 2>&1 | Tee-Object -FilePath $vlog -Append | Out-Null
     if($LASTEXITCODE -ne 0){ return $false }
@@ -87,7 +92,8 @@ function Invoke-Task($State,$Task) {
   $State.current_task = $Task
   $State.next_action = "implement:$Task"
   Save-State $State
-  $existingStatus = git -C $wt status --porcelain
+  $existingHead = (git -C $wt rev-parse HEAD).Trim()
+   $existingStatus = git -C $wt status --porcelain
   $reuseExisting = ($existingHead -ne $base -and [string]::IsNullOrWhiteSpace(($existingStatus -join '')))
   if($reuseExisting) {
     Write-Log "Existing committed implementation detected; skip duplicate implementation task=$Task head=$existingHead"
@@ -111,10 +117,21 @@ If FAIL, list concrete findings and the smallest required fix.
 "@
   $reviewLog = Join-Path $Logs "$Task-review.log"
   $reviewCode = Invoke-Codex $wt $reviewPrompt $reviewLog 'read'
-  if($reviewCode -ne 0 -or -not (Select-String -LiteralPath $reviewLog -Pattern 'VERDICT: PASS' -Quiet)) {
-    Set-TaskState $State $Task 'blocked' "Independent review failed; see $reviewLog" | Out-Null
-    return $false
-  }
+     if($reviewCode -ne 0 -or -not (Select-String -LiteralPath $reviewLog -Pattern 'VERDICT: PASS' -Quiet)) {
+     $fixPrompt = @"
+You are fixing the existing implementation for Maustudio task '$Task'.
+Read the task contract at D:\Studio\Maustudio\tasks\$Task.md and the independent review at $reviewLog.
+Implement only the smallest fixes required by the review findings. Add regression tests for each fixed behavior. Do not broaden scope, do not spawn agents, and do not remove existing tests. Run formatting, workspace tests, and workspace build offline, inspect the diff, and commit with a clear fix message.
+"@
+     $fixLog = Join-Path $Logs "$Task-review-fix.log"
+     $fixCode = Invoke-Codex $wt $fixPrompt $fixLog 'write'
+     if($fixCode -eq 0) { $reviewCode = Invoke-Codex $wt $reviewPrompt $reviewLog 'read' }
+     if($fixCode -ne 0 -or $reviewCode -ne 0 -or -not (Select-String -LiteralPath $reviewLog -Pattern 'VERDICT: PASS' -Quiet)) {
+       Set-TaskState $State $Task 'blocked' "Independent review failed after bounded fix attempt; see $reviewLog" | Out-Null
+       return $false
+     }
+      }
+
   if(-not (Invoke-Verify $wt $Task)) {
     Set-TaskState $State $Task 'blocked' "Verification failed; see $Reports\$Task-verification.log" | Out-Null
     return $false
