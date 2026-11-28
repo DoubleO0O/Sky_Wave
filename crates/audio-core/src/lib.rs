@@ -4,12 +4,179 @@ pub struct PcmBuffer {
     channels: u16,
     samples: Vec<f32>,
 }
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum AudioError {
     InvalidSampleRate,
     ZeroChannels,
     MismatchedLength { samples: usize, channels: u16 },
+    DeviceUnavailable,
+    AlreadyRunning,
+    CallbackInUse,
+    InvalidBufferPeriod,
+    WasapiUnavailable,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioConfig {
+    sample_rate: u32,
+    channels: u16,
+    buffer_period_frames: usize,
+}
+
+impl AudioConfig {
+    pub fn new(
+        sample_rate: u32,
+        channels: u16,
+        buffer_period_frames: usize,
+    ) -> Result<Self, AudioError> {
+        if sample_rate == 0 {
+            return Err(AudioError::InvalidSampleRate);
+        }
+        if channels == 0 {
+            return Err(AudioError::ZeroChannels);
+        }
+        if buffer_period_frames == 0 {
+            return Err(AudioError::InvalidBufferPeriod);
+        }
+        Ok(Self {
+            sample_rate,
+            channels,
+            buffer_period_frames,
+        })
+    }
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+    pub fn channels(&self) -> u16 {
+        self.channels
+    }
+    pub fn buffer_period_frames(&self) -> usize {
+        self.buffer_period_frames
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamState {
+    Stopped,
+    Running,
+}
+
+pub trait AudioDevice {
+    type Stream: AudioStream;
+    fn open(&self, requested: AudioConfig) -> Result<Self::Stream, AudioError>;
+}
+
+pub trait AudioStream {
+    fn config(&self) -> AudioConfig;
+    fn start(&mut self, callback: &mut dyn FnMut(&mut [f32])) -> Result<(), AudioError>;
+    fn stop(&mut self) -> Result<(), AudioError>;
+    fn state(&self) -> StreamState;
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct DummyAudioDevice {
+    available: bool,
+}
+
+impl DummyAudioDevice {
+    pub fn available() -> Self {
+        Self { available: true }
+    }
+    pub fn unavailable() -> Self {
+        Self { available: false }
+    }
+}
+
+pub struct DummyAudioStream {
+    config: AudioConfig,
+    state: StreamState,
+    callback_owned: bool,
+    completed_callbacks: usize,
+}
+
+impl AudioDevice for DummyAudioDevice {
+    type Stream = DummyAudioStream;
+    fn open(&self, requested: AudioConfig) -> Result<Self::Stream, AudioError> {
+        if !self.available {
+            return Err(AudioError::DeviceUnavailable);
+        }
+        let period = if requested.buffer_period_frames <= 128 {
+            128
+        } else {
+            requested.buffer_period_frames
+        };
+        Ok(DummyAudioStream {
+            config: AudioConfig {
+                buffer_period_frames: period,
+                ..requested
+            },
+            state: StreamState::Stopped,
+            callback_owned: false,
+            completed_callbacks: 0,
+        })
+    }
+}
+
+impl AudioStream for DummyAudioStream {
+    fn config(&self) -> AudioConfig {
+        self.config
+    }
+    fn start(&mut self, callback: &mut dyn FnMut(&mut [f32])) -> Result<(), AudioError> {
+        if self.state == StreamState::Running {
+            return Err(AudioError::AlreadyRunning);
+        }
+        if self.callback_owned {
+            return Err(AudioError::CallbackInUse);
+        }
+        self.callback_owned = true;
+        self.state = StreamState::Running;
+        let mut buffer =
+            vec![0.0; self.config.buffer_period_frames * self.config.channels as usize];
+        callback(&mut buffer);
+        self.completed_callbacks += 1;
+        Ok(())
+    }
+    fn stop(&mut self) -> Result<(), AudioError> {
+        self.state = StreamState::Stopped;
+        self.callback_owned = false;
+        Ok(())
+    }
+    fn state(&self) -> StreamState {
+        self.state
+    }
+}
+
+impl DummyAudioStream {
+    pub fn completed_callbacks(&self) -> usize {
+        self.completed_callbacks
+    }
+    pub fn callback_is_owned(&self) -> bool {
+        self.callback_owned
+    }
+}
+
+#[cfg(windows)]
+pub mod wasapi {
+    use super::{AudioConfig, AudioError};
+
+    /// WASAPI boundary reserved for the Windows adapter.
+    ///
+    /// The current workspace has no sanctioned Windows bindings in its dependency
+    /// cache, so this function refuses to claim device enumeration until a reviewed
+    /// `windows-sys` or equivalent dependency is introduced and verified on Windows.
+    pub fn enumerate_devices() -> Result<Vec<String>, AudioError> {
+        Err(AudioError::WasapiUnavailable)
+    }
+
+    pub struct WasapiDevice;
+    impl WasapiDevice {
+        pub fn open(_config: AudioConfig) -> Result<(), AudioError> {
+            Err(AudioError::WasapiUnavailable)
+        }
+    }
+}
+
 impl PcmBuffer {
     pub fn new(sample_rate: u32, channels: u16, samples: Vec<f32>) -> Result<Self, AudioError> {
         if sample_rate == 0 {
@@ -43,6 +210,7 @@ impl PcmBuffer {
         &self.samples
     }
 }
+
 #[cfg(test)]
 pub mod test_support {
     use super::PcmBuffer;
