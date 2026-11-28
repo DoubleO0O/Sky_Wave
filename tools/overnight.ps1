@@ -56,12 +56,16 @@ function Invoke-Verify([string]$Worktree,[string]$Task) {
   try {
     "=== $Task verification $(Get-Date -Format o) ===" | Set-Content $vlog -Encoding UTF8
     if(Test-Path 'Cargo.toml') {
-      cargo fmt --all -- --check 2>&1 | Tee-Object -FilePath $vlog -Append | Out-Null
-      if($LASTEXITCODE -ne 0){ return $false }
-      cargo test --workspace 2>&1 | Tee-Object -FilePath $vlog -Append | Out-Null
-      if($LASTEXITCODE -ne 0){ return $false }
-      cargo build --workspace 2>&1 | Tee-Object -FilePath $vlog -Append | Out-Null
-      if($LASTEXITCODE -ne 0){ return $false }
+      $oldTarget = $env:CARGO_TARGET_DIR
+      $env:CARGO_TARGET_DIR = Join-Path $Ops "target-$Task"
+      try {
+        cargo fmt --all -- --check 2>&1 | Tee-Object -FilePath $vlog -Append | Out-Null
+        if($LASTEXITCODE -ne 0){ return $false }
+        cargo test --workspace --offline 2>&1 | Tee-Object -FilePath $vlog -Append | Out-Null
+        if($LASTEXITCODE -ne 0){ return $false }
+        cargo build --workspace --offline 2>&1 | Tee-Object -FilePath $vlog -Append | Out-Null
+        if($LASTEXITCODE -ne 0){ return $false }
+      } finally { $env:CARGO_TARGET_DIR = $oldTarget }
     }
     git diff --check 2>&1 | Tee-Object -FilePath $vlog -Append | Out-Null
     if($LASTEXITCODE -ne 0){ return $false }
@@ -83,10 +87,16 @@ function Invoke-Task($State,$Task) {
   $State.current_task = $Task
   $State.next_action = "implement:$Task"
   Save-State $State
-  $prompt = Get-Content -LiteralPath (Join-Path $Root "tasks\$Task.md") -Raw -Encoding UTF8
-  $implLog = Join-Path $Logs "$Task-implement.log"
-  $code = Invoke-Codex $wt $prompt $implLog 'write'
-  if($code -ne 0) { Set-TaskState $State $Task 'blocked' "Codex implementation exit $code" | Out-Null; return $false }
+  $existingStatus = git -C $wt status --porcelain
+  $reuseExisting = ($existingHead -ne $base -and [string]::IsNullOrWhiteSpace(($existingStatus -join '')))
+  if($reuseExisting) {
+    Write-Log "Existing committed implementation detected; skip duplicate implementation task=$Task head=$existingHead"
+  } else {
+    $prompt = Get-Content -LiteralPath (Join-Path $Root "tasks\$Task.md") -Raw -Encoding UTF8
+    $implLog = Join-Path $Logs "$Task-implement.log"
+    $code = Invoke-Codex $wt $prompt $implLog 'write'
+    if($code -ne 0) { Set-TaskState $State $Task 'blocked' "Codex implementation exit $code" | Out-Null; return $false }
+  }
   $head = (git -C $wt rev-parse HEAD).Trim()
   $changed = git -C $wt diff --name-only $base $head
   if([string]::IsNullOrWhiteSpace(($changed -join ''))) { Set-TaskState $State $Task 'blocked' 'Codex produced no diff' | Out-Null; return $false }
@@ -94,7 +104,8 @@ function Invoke-Task($State,$Task) {
 You are the independent reviewer for Maustudio task '$Task'.
 Read the task contract at D:\Studio\Maustudio\tasks\$Task.md.
 Review the diff from commit $base to HEAD in this worktree. Do not modify files.
-Check scope, correctness, tests, Rust safety, deterministic behavior, and whether the task is genuinely ready to merge.
+Use static inspection only: do NOT run cargo, rustc, clippy, builds, tests, or any command that writes target files. The controller performs those verification commands separately.
+Check scope, correctness, tests present, Rust safety, deterministic behavior, persistence/error semantics, and whether the task is ready to merge.
 At the end print exactly one line: VERDICT: PASS or VERDICT: FAIL.
 If FAIL, list concrete findings and the smallest required fix.
 "@
