@@ -3,6 +3,7 @@ use project_core::{
     ChannelMapping, Clip, ClipEditCommand, Crossfade, EditHistory, Project, ProjectError,
     RecoveryStore, Track,
 };
+use std::{sync::Arc, thread};
 
 fn source() -> PcmBuffer {
     PcmBuffer::new(48_000, 1, vec![1.0, 2.0, 3.0, 4.0]).unwrap()
@@ -140,6 +141,62 @@ fn recovery_store_prunes_old_generations_after_atomic_writes() {
         .unwrap()
         .filter_map(Result::ok)
         .any(|entry| entry.file_name().to_string_lossy().contains(".tmp-")));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn recovery_store_serializes_concurrent_generation_writes() {
+    let dir = std::env::temp_dir().join(format!(
+        "maustudio-recovery-concurrent-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = Arc::new(RecoveryStore::new(&dir, 8).unwrap());
+    let mut handles = Vec::new();
+    for timeline_start_frame in 0..8 {
+        let store = Arc::clone(&store);
+        handles.push(thread::spawn(move || {
+            let project = ClipEditCommand::move_clip("track", "clip", timeline_start_frame)
+                .apply(&edit_project())
+                .unwrap();
+            (store.write_generation(&project).unwrap(), project)
+        }));
+    }
+
+    let mut writes = handles
+        .into_iter()
+        .map(|handle| handle.join().unwrap())
+        .collect::<Vec<_>>();
+    writes.sort_by_key(|(generation, _)| *generation);
+    assert_eq!(
+        writes
+            .iter()
+            .map(|(generation, _)| *generation)
+            .collect::<Vec<_>>(),
+        (1..=8).collect::<Vec<_>>()
+    );
+    let expected = writes.last().unwrap().1.clone();
+    assert_eq!(store.recover().unwrap(), expected);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn recovery_store_reports_generation_cleanup_failures() {
+    let project = edit_project();
+    let dir = std::env::temp_dir().join(format!(
+        "maustudio-recovery-cleanup-error-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = RecoveryStore::new(&dir, 1).unwrap();
+    store.write_generation(&project).unwrap();
+    std::fs::remove_file(store.generation_path(1)).unwrap();
+    std::fs::create_dir(store.generation_path(1)).unwrap();
+
+    assert!(matches!(
+        store.write_generation(&project),
+        Err(ProjectError::Io(_))
+    ));
     let _ = std::fs::remove_dir_all(dir);
 }
 

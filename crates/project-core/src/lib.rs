@@ -2,8 +2,15 @@ use audio_core::PcmBuffer;
 use std::{
     fmt, fs, io,
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
+
+static RECOVERY_WRITE_LOCK: Mutex<()> = Mutex::new(());
+static TEMP_FILE_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ChannelMapping {
@@ -285,12 +292,10 @@ impl Project {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        tmp.set_extension(format!("tmp-{}-{}", std::process::id(), suffix));
+        let file_id = TEMP_FILE_ID.fetch_add(1, Ordering::Relaxed);
+        tmp.set_extension(format!("tmp-{}-{}-{}", std::process::id(), suffix, file_id));
         fs::write(&tmp, self.to_json())?;
-        if path.exists() {
-            fs::remove_file(path)?;
-        }
-        if let Err(error) = fs::rename(&tmp, path) {
+        if let Err(error) = atomic_replace(&tmp, path) {
             let _ = fs::remove_file(&tmp);
             return Err(error.into());
         }
@@ -467,6 +472,9 @@ impl RecoveryStore {
     }
 
     pub fn write_generation(&self, project: &Project) -> Result<u64, ProjectError> {
+        let _lock = RECOVERY_WRITE_LOCK
+            .lock()
+            .map_err(|_| ProjectError::InvalidDocument("recovery write lock poisoned".into()))?;
         let next = self
             .latest_generation()
             .unwrap_or(0)
@@ -474,13 +482,14 @@ impl RecoveryStore {
             .ok_or_else(|| ProjectError::InvalidDocument("generation overflow".into()))?;
         let path = self.generation_path(next);
         let mut tmp = path.clone();
-        tmp.set_extension(format!("tmp-{}", std::process::id()));
+        let file_id = TEMP_FILE_ID.fetch_add(1, Ordering::Relaxed);
+        tmp.set_extension(format!("tmp-{}-{}", std::process::id(), file_id));
         fs::write(&tmp, project.to_json())?;
-        if let Err(error) = fs::rename(&tmp, &path) {
+        if let Err(error) = atomic_replace(&tmp, &path) {
             let _ = fs::remove_file(&tmp);
             return Err(error.into());
         }
-        self.prune_generations(next);
+        self.prune_generations(next)?;
         Ok(next)
     }
 
@@ -526,13 +535,68 @@ impl RecoveryStore {
             .collect()
     }
 
-    fn prune_generations(&self, latest: u64) {
+    fn prune_generations(&self, latest: u64) -> Result<(), ProjectError> {
         let minimum = latest.saturating_sub(self.max_generations as u64 - 1);
         for generation in self.generations() {
             if generation < minimum {
-                let _ = fs::remove_file(self.generation_path(generation));
+                fs::remove_file(self.generation_path(generation))?;
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn atomic_replace(from: &Path, to: &Path) -> io::Result<()> {
+    fs::rename(from, to)
+}
+
+#[cfg(windows)]
+fn atomic_replace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
+    let from: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+    let to: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+    let replaced = unsafe {
+        MoveFileExW(
+            from.as_ptr(),
+            to.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if replaced == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn MoveFileExW(existing_file_name: *const u16, new_file_name: *const u16, flags: u32) -> i32;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_atomic_replace_keeps_existing_project() {
+        let directory =
+            std::env::temp_dir().join(format!("maustudio-atomic-replace-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        let destination = directory.join("project.json");
+        let source = directory.join("replacement.tmp");
+        let project = Project::new(48_000, Vec::new()).unwrap();
+        project.save(&destination).unwrap();
+
+        assert!(atomic_replace(&source, &destination).is_err());
+        assert_eq!(Project::load(&destination).unwrap(), project);
+        let _ = fs::remove_dir_all(directory);
     }
 }
 
