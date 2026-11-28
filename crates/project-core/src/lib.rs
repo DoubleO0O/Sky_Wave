@@ -6,8 +6,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-#[cfg(not(windows))]
-use std::{thread, time::Duration};
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
 
 static TEMP_FILE_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -479,8 +479,8 @@ pub struct RecoveryStore {
 }
 
 struct RecoveryLock {
-    #[cfg(not(windows))]
-    path: PathBuf,
+    #[cfg(unix)]
+    file: fs::File,
     #[cfg(windows)]
     handle: *mut std::ffi::c_void,
 }
@@ -516,20 +516,27 @@ impl RecoveryLock {
             }
         }
 
-        #[cfg(not(windows))]
+        #[cfg(unix)]
         {
             let path = directory.join(".recovery.lock");
-            loop {
-                match fs::create_dir(&path) {
-                    Ok(()) => {
-                        return Ok(Self { path });
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                        thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(error) => return Err(error),
-                }
+            let file = match fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .open(&path)
+            {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::IsADirectory => fs::OpenOptions::new()
+                    .create(true)
+                    .read(true)
+                    .write(true)
+                    .open(directory.join(".recovery.lockfile"))?,
+                Err(error) => return Err(error),
+            };
+            if unsafe { flock(file.as_raw_fd(), LOCK_EX) } != 0 {
+                return Err(io::Error::last_os_error());
             }
+            Ok(Self { file })
         }
     }
 }
@@ -542,9 +549,22 @@ impl Drop for RecoveryLock {
             CloseHandle(self.handle);
         }
 
-        #[cfg(not(windows))]
-        let _ = fs::remove_dir(&self.path);
+        #[cfg(unix)]
+        unsafe {
+            let _ = flock(self.file.as_raw_fd(), LOCK_UN);
+        }
     }
+}
+
+#[cfg(unix)]
+const LOCK_EX: i32 = 2;
+
+#[cfg(unix)]
+const LOCK_UN: i32 = 8;
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn flock(fd: i32, operation: i32) -> i32;
 }
 
 impl RecoveryStore {
@@ -592,11 +612,12 @@ impl RecoveryStore {
         let _lock = RecoveryLock::acquire(&self.directory)?;
         let mut generations = self.generations()?;
         generations.sort_unstable_by(|a, b| b.cmp(a));
-        let mut found = false;
+        let found = !generations.is_empty();
         for generation in generations {
-            found = true;
-            if let Ok(project) = Project::load(&self.generation_path(generation)) {
-                return Ok(project);
+            match Project::load(&self.generation_path(generation)) {
+                Ok(project) => return Ok(project),
+                Err(ProjectError::InvalidDocument(_)) => continue,
+                Err(error @ ProjectError::Io(_)) => return Err(error),
             }
         }
         if found {
@@ -628,8 +649,10 @@ impl RecoveryStore {
             else {
                 continue;
             };
-            if let Ok(generation) = number.parse() {
-                generations.push(generation);
+            if let Ok(generation) = number.parse::<u64>() {
+                if generation.to_string() == number {
+                    generations.push(generation);
+                }
             }
         }
         Ok(generations)

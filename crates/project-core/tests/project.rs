@@ -6,11 +6,73 @@ use project_core::{
 use std::{
     fs,
     path::PathBuf,
-    process::Command,
+    process::{Child, Command},
     sync::Arc,
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+fn wait_for_path(path: &std::path::Path, timeout: Duration) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    while !path.exists() {
+        if Instant::now() >= deadline {
+            return Err(format!("timed out waiting for {}", path.display()));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+fn wait_for_children(children: &mut [Child], timeout: Duration) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    let mut finished = vec![false; children.len()];
+    loop {
+        let mut all_finished = true;
+        for (index, child) in children.iter_mut().enumerate() {
+            if finished[index] {
+                continue;
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    finished[index] = true;
+                    if !status.success() {
+                        return Err(format!("writer {index} exited with {status}"));
+                    }
+                }
+                Ok(None) => all_finished = false,
+                Err(error) => return Err(format!("failed waiting for writer {index}: {error}")),
+            }
+        }
+        if all_finished {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err("timed out waiting for recovery writers".into());
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn stop_children(children: &mut [Child]) {
+    for child in children.iter_mut() {
+        let _ = child.kill();
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let mut all_finished = true;
+        for child in children.iter_mut() {
+            match child.try_wait() {
+                Ok(Some(_)) => {}
+                Ok(None) => all_finished = false,
+                Err(_) => {}
+            }
+        }
+        if all_finished || Instant::now() >= deadline {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
 
 fn source() -> PcmBuffer {
     PcmBuffer::new(48_000, 1, vec![1.0, 2.0, 3.0, 4.0]).unwrap()
@@ -198,6 +260,39 @@ fn recovery_store_prunes_old_generations_after_atomic_writes() {
 }
 
 #[test]
+fn recovery_propagates_io_errors_from_the_newest_generation() {
+    let project = edit_project();
+    let dir = std::env::temp_dir().join(format!(
+        "maustudio-recovery-read-error-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let store = RecoveryStore::new(&dir, 3).unwrap();
+    store.write_generation(&project).unwrap();
+    fs::create_dir(store.generation_path(2)).unwrap();
+
+    assert!(matches!(store.recover(), Err(ProjectError::Io(_))));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn recovery_ignores_noncanonical_generation_aliases() {
+    let project = edit_project();
+    let dir = std::env::temp_dir().join(format!(
+        "maustudio-recovery-generation-alias-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let store = RecoveryStore::new(&dir, 1).unwrap();
+    store.write_generation(&project).unwrap();
+    fs::copy(store.generation_path(1), dir.join("generation-01.json")).unwrap();
+
+    assert_eq!(store.write_generation(&project).unwrap(), 2);
+    assert!(dir.join("generation-01.json").is_file());
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn recovery_store_serializes_concurrent_generation_writes() {
     let dir = std::env::temp_dir().join(format!(
         "maustudio-recovery-concurrent-{}",
@@ -235,10 +330,6 @@ fn recovery_store_serializes_concurrent_generation_writes() {
 
 #[test]
 fn recovery_store_allocates_distinct_generations_across_processes() {
-    if std::env::var_os("MAUSTUDIO_RECOVERY_CHILD").is_some() {
-        return;
-    }
-
     let suffix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -250,67 +341,178 @@ fn recovery_store_allocates_distinct_generations_across_processes() {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let start = dir.join("start");
+    let proceed = dir.join("proceed");
     let executable = std::env::current_exe().unwrap();
     let mut children = Vec::new();
 
     for (index, timeline_start_frame) in [101, 202].into_iter().enumerate() {
         let ready = dir.join(format!("ready-{index}"));
-        children.push(
-            Command::new(&executable)
-                .args(["--exact", "recovery_store_generation_writer", "--nocapture"])
-                .env("MAUSTUDIO_RECOVERY_CHILD", "1")
-                .env("MAUSTUDIO_RECOVERY_DIR", &dir)
-                .env("MAUSTUDIO_RECOVERY_READY", &ready)
-                .env("MAUSTUDIO_RECOVERY_START", &start)
-                .env(
-                    "MAUSTUDIO_RECOVERY_TIMELINE",
-                    timeline_start_frame.to_string(),
-                )
-                .spawn()
-                .unwrap(),
-        );
-    }
-
-    for index in 0..2 {
-        let ready = dir.join(format!("ready-{index}"));
-        for _ in 0..200 {
-            if ready.exists() {
-                break;
+        let child = Command::new(&executable)
+            .args([
+                "--exact",
+                "recovery_store_generation_writer",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("MAUSTUDIO_RECOVERY_DIR", &dir)
+            .env("MAUSTUDIO_RECOVERY_READY", &ready)
+            .env("MAUSTUDIO_RECOVERY_START", &start)
+            .env(
+                "MAUSTUDIO_RECOVERY_PREPARED",
+                dir.join(format!("prepared-{index}")),
+            )
+            .env("MAUSTUDIO_RECOVERY_PROCEED", &proceed)
+            .env(
+                "MAUSTUDIO_RECOVERY_TIMELINE",
+                timeline_start_frame.to_string(),
+            )
+            .spawn();
+        match child {
+            Ok(child) => children.push(child),
+            Err(error) => {
+                let _ = fs::write(&start, b"stop");
+                stop_children(&mut children);
+                let _ = fs::remove_dir_all(&dir);
+                panic!("failed to spawn recovery writer {index}: {error}");
             }
-            thread::sleep(Duration::from_millis(10));
         }
-        assert!(ready.exists(), "writer {index} did not become ready");
-    }
-    fs::write(&start, b"go").unwrap();
-
-    for child in children {
-        assert!(child.wait_with_output().unwrap().status.success());
     }
 
-    assert!(dir.join("generation-1.json").is_file());
-    assert!(dir.join("generation-2.json").is_file());
-    let _ = fs::remove_dir_all(dir);
+    let result = (|| -> Result<(), String> {
+        for index in 0..2 {
+            wait_for_path(&dir.join(format!("ready-{index}")), Duration::from_secs(5))?;
+        }
+        fs::write(&start, b"go").map_err(|error| format!("failed to release writers: {error}"))?;
+        for index in 0..2 {
+            wait_for_path(
+                &dir.join(format!("prepared-{index}")),
+                Duration::from_secs(5),
+            )?;
+        }
+        fs::write(&proceed, b"go")
+            .map_err(|error| format!("failed to release prepared writers: {error}"))?;
+        wait_for_children(&mut children, Duration::from_secs(10))?;
+
+        let mut generation_names = fs::read_dir(&dir)
+            .map_err(|error| format!("failed to read recovery directory: {error}"))?
+            .filter_map(Result::ok)
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| name.starts_with("generation-") && name.ends_with(".json"))
+            .collect::<Vec<_>>();
+        generation_names.sort();
+        if generation_names != ["generation-1.json", "generation-2.json"] {
+            return Err(format!("unexpected generation files: {generation_names:?}"));
+        }
+
+        let mut payloads = [1_u64, 2_u64]
+            .into_iter()
+            .map(|generation| {
+                let project = Project::load(&dir.join(format!("generation-{generation}.json")))
+                    .map_err(|error| {
+                        format!("failed to load generation {generation}: {error:?}")
+                    })?;
+                Ok::<_, String>((
+                    project.tracks[0].clips[0].timeline_start_frame,
+                    project.tracks[0].source_reference.clone(),
+                ))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        payloads.sort();
+        if payloads != [(101, "child-101".into()), (202, "child-202".into())] {
+            return Err(format!("unexpected generation payloads: {payloads:?}"));
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::write(&start, b"stop");
+        stop_children(&mut children);
+    }
+    let _ = fs::remove_dir_all(&dir);
+    result.unwrap();
 }
 
 #[test]
-fn recovery_store_generation_writer() {
-    let Some(directory) = std::env::var_os("MAUSTUDIO_RECOVERY_DIR") else {
-        return;
-    };
-    let ready = PathBuf::from(std::env::var_os("MAUSTUDIO_RECOVERY_READY").unwrap());
-    let start = PathBuf::from(std::env::var_os("MAUSTUDIO_RECOVERY_START").unwrap());
-    let timeline_start_frame = std::env::var("MAUSTUDIO_RECOVERY_TIMELINE")
+fn recovery_store_does_not_block_on_a_stale_lock_directory() {
+    let suffix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .unwrap()
-        .parse::<usize>()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "maustudio-recovery-stale-lock-{}-{suffix}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir(dir.join(".recovery.lock")).unwrap();
+    let start = dir.join("start");
+    let ready = dir.join("ready");
+    let executable = std::env::current_exe().unwrap();
+    let mut child = Command::new(executable)
+        .args([
+            "--exact",
+            "recovery_store_generation_writer",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("MAUSTUDIO_RECOVERY_DIR", &dir)
+        .env("MAUSTUDIO_RECOVERY_READY", &ready)
+        .env("MAUSTUDIO_RECOVERY_START", &start)
+        .env("MAUSTUDIO_RECOVERY_TIMELINE", "303")
+        .spawn()
         .unwrap();
-    fs::write(ready, b"ready").unwrap();
-    while !start.exists() {
-        thread::sleep(Duration::from_millis(1));
+
+    let result = (|| -> Result<(), String> {
+        wait_for_path(&ready, Duration::from_secs(5))?;
+        fs::write(&start, b"go").map_err(|error| format!("failed to release writer: {error}"))?;
+        wait_for_children(std::slice::from_mut(&mut child), Duration::from_secs(5))?;
+        let project = Project::load(&dir.join("generation-1.json"))
+            .map_err(|error| format!("failed to load generated project: {error:?}"))?;
+        if project.tracks[0].clips[0].timeline_start_frame != 303 {
+            return Err("stale lock writer produced the wrong payload".into());
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::write(&start, b"stop");
+        stop_children(std::slice::from_mut(&mut child));
+    }
+    let _ = fs::remove_dir_all(&dir);
+    result.unwrap();
+}
+
+#[test]
+#[ignore]
+fn recovery_store_generation_writer() {
+    let directory = PathBuf::from(
+        std::env::var_os("MAUSTUDIO_RECOVERY_DIR")
+            .expect("MAUSTUDIO_RECOVERY_DIR must be set for the writer helper"),
+    );
+    let ready = PathBuf::from(
+        std::env::var_os("MAUSTUDIO_RECOVERY_READY")
+            .expect("MAUSTUDIO_RECOVERY_READY must be set for the writer helper"),
+    );
+    let start = PathBuf::from(
+        std::env::var_os("MAUSTUDIO_RECOVERY_START")
+            .expect("MAUSTUDIO_RECOVERY_START must be set for the writer helper"),
+    );
+    let timeline_start_frame = std::env::var("MAUSTUDIO_RECOVERY_TIMELINE")
+        .expect("MAUSTUDIO_RECOVERY_TIMELINE must be set for the writer helper")
+        .parse::<usize>()
+        .expect("MAUSTUDIO_RECOVERY_TIMELINE must be a number");
+    fs::write(&ready, b"ready").unwrap();
+    wait_for_path(&start, Duration::from_secs(10)).unwrap();
+    if let Some(prepared) = std::env::var_os("MAUSTUDIO_RECOVERY_PREPARED") {
+        let proceed = PathBuf::from(
+            std::env::var_os("MAUSTUDIO_RECOVERY_PROCEED")
+                .expect("MAUSTUDIO_RECOVERY_PROCEED must be set with prepared barrier"),
+        );
+        fs::write(prepared, b"prepared").unwrap();
+        wait_for_path(&proceed, Duration::from_secs(10)).unwrap();
     }
 
     let mut project = edit_project();
     project.tracks[0].clips[0].timeline_start_frame = timeline_start_frame;
-    project.tracks[0].source_reference = "x".repeat(8 * 1024 * 1024);
+    project.tracks[0].source_reference = format!("child-{timeline_start_frame}");
     RecoveryStore::new(directory, 8)
         .unwrap()
         .write_generation(&project)
@@ -409,6 +611,28 @@ fn persistence_rejects_invalid_public_project_fields() {
     ));
     assert!(!store.generation_path(1).exists());
 
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn project_save_preserves_an_existing_valid_target_when_validation_fails() {
+    let root = std::env::temp_dir().join(format!(
+        "maustudio-persistence-existing-target-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("project.json");
+    let valid = edit_project();
+    valid.save(&path).unwrap();
+
+    let mut invalid = valid.clone();
+    invalid.tracks[0].clips[0].frame_length = 0;
+    assert!(matches!(
+        invalid.save(&path),
+        Err(ProjectError::InvalidDocument(_))
+    ));
+    assert_eq!(Project::load(&path).unwrap(), valid);
     let _ = fs::remove_dir_all(root);
 }
 
