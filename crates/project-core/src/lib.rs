@@ -2,8 +2,15 @@ use audio_core::PcmBuffer;
 use std::{
     fmt, fs, io,
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
+
+static RECOVERY_WRITE_LOCK: Mutex<()> = Mutex::new(());
+static TEMP_FILE_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ChannelMapping {
@@ -17,6 +24,165 @@ pub struct Clip {
     pub frame_length: usize,
     pub gain: f32,
     pub channel_mapping: ChannelMapping,
+    pub crossfade: Option<Crossfade>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Crossfade {
+    pub fade_in_frames: usize,
+    pub fade_out_frames: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClipEditCommand {
+    Move {
+        track_id: String,
+        clip_id: String,
+        timeline_start_frame: usize,
+    },
+    Trim {
+        track_id: String,
+        clip_id: String,
+        source_start_frame: usize,
+        frame_length: usize,
+    },
+    Gain {
+        track_id: String,
+        clip_id: String,
+        gain: f32,
+    },
+    Crossfade {
+        track_id: String,
+        clip_id: String,
+        crossfade: Option<Crossfade>,
+    },
+}
+
+impl ClipEditCommand {
+    pub fn move_clip(
+        track_id: impl Into<String>,
+        clip_id: impl Into<String>,
+        timeline_start_frame: usize,
+    ) -> Self {
+        Self::Move {
+            track_id: track_id.into(),
+            clip_id: clip_id.into(),
+            timeline_start_frame,
+        }
+    }
+    pub fn trim_clip(
+        track_id: impl Into<String>,
+        clip_id: impl Into<String>,
+        source_start_frame: usize,
+        frame_length: usize,
+    ) -> Self {
+        Self::Trim {
+            track_id: track_id.into(),
+            clip_id: clip_id.into(),
+            source_start_frame,
+            frame_length,
+        }
+    }
+    pub fn set_gain(track_id: impl Into<String>, clip_id: impl Into<String>, gain: f32) -> Self {
+        Self::Gain {
+            track_id: track_id.into(),
+            clip_id: clip_id.into(),
+            gain,
+        }
+    }
+    pub fn set_crossfade(
+        track_id: impl Into<String>,
+        clip_id: impl Into<String>,
+        crossfade: Option<Crossfade>,
+    ) -> Self {
+        Self::Crossfade {
+            track_id: track_id.into(),
+            clip_id: clip_id.into(),
+            crossfade,
+        }
+    }
+
+    pub fn apply(&self, project: &Project) -> Result<Project, ProjectError> {
+        let (track_id, clip_id) = self.target();
+        let mut edited = project.clone();
+        let track = edited
+            .tracks
+            .iter_mut()
+            .find(|track| track.id == track_id)
+            .ok_or_else(|| ProjectError::InvalidDocument("track not found".into()))?;
+        let clip = track
+            .clips
+            .iter_mut()
+            .find(|clip| clip.id == clip_id)
+            .ok_or_else(|| ProjectError::InvalidDocument("clip not found".into()))?;
+        match self {
+            Self::Move {
+                timeline_start_frame,
+                ..
+            } => {
+                clip.timeline_start_frame = *timeline_start_frame;
+            }
+            Self::Trim {
+                source_start_frame,
+                frame_length,
+                ..
+            } => {
+                if *frame_length == 0 {
+                    return Err(ProjectError::InvalidDocument("invalid trim length".into()));
+                }
+                if let Some(crossfade) = &clip.crossfade {
+                    validate_crossfade(crossfade, *frame_length)?;
+                }
+                clip.source_start_frame = *source_start_frame;
+                clip.frame_length = *frame_length;
+            }
+            Self::Gain { gain, .. } => {
+                if !gain.is_finite() {
+                    return Err(ProjectError::InvalidDocument("invalid gain".into()));
+                }
+                clip.gain = *gain;
+            }
+            Self::Crossfade { crossfade, .. } => {
+                if let Some(crossfade) = crossfade {
+                    validate_crossfade(crossfade, clip.frame_length)?;
+                }
+                clip.crossfade = crossfade.clone();
+            }
+        }
+        Ok(edited)
+    }
+
+    fn target(&self) -> (&str, &str) {
+        match self {
+            Self::Move {
+                track_id, clip_id, ..
+            }
+            | Self::Trim {
+                track_id, clip_id, ..
+            }
+            | Self::Gain {
+                track_id, clip_id, ..
+            }
+            | Self::Crossfade {
+                track_id, clip_id, ..
+            } => (track_id, clip_id),
+        }
+    }
+}
+
+pub type EditCommand = ClipEditCommand;
+
+fn validate_crossfade(crossfade: &Crossfade, frame_length: usize) -> Result<(), ProjectError> {
+    if crossfade
+        .fade_in_frames
+        .checked_add(crossfade.fade_out_frames)
+        .is_none_or(|total| total > frame_length)
+    {
+        return Err(ProjectError::InvalidDocument(
+            "crossfade exceeds clip".into(),
+        ));
+    }
+    Ok(())
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct Track {
@@ -65,6 +231,7 @@ impl Clip {
             frame_length,
             gain,
             channel_mapping,
+            crossfade: None,
         })
     }
     pub fn render_into(
@@ -125,12 +292,13 @@ impl Project {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        tmp.set_extension(format!("tmp-{}-{}", std::process::id(), suffix));
-        fs::write(&tmp, self.to_json())?;
-        if path.exists() {
-            fs::remove_file(path)?;
+        let file_id = TEMP_FILE_ID.fetch_add(1, Ordering::Relaxed);
+        tmp.set_extension(format!("tmp-{}-{}-{}", std::process::id(), suffix, file_id));
+        if let Err(error) = fs::write(&tmp, self.to_json()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(error.into());
         }
-        if let Err(error) = fs::rename(&tmp, path) {
+        if let Err(error) = atomic_replace(&tmp, path) {
             let _ = fs::remove_file(&tmp);
             return Err(error.into());
         }
@@ -153,7 +321,14 @@ impl Project {
                 })
                 .collect()
         }
-        let tracks = self.tracks.iter().map(|t| { let clips = t.clips.iter().map(|c| format!(r#"{{"id":"{}","source_start":{},"timeline_start":{},"length":{},"gain":{},"channel_mapping":"mono_to_mono"}}"#, esc(&c.id), c.source_start_frame, c.timeline_start_frame, c.frame_length, c.gain)).collect::<Vec<_>>().join(","); format!(r#"{{"id":"{}","source_reference":"{}","clips":[{}]}}"#, esc(&t.id), esc(&t.source_reference), clips) }).collect::<Vec<_>>().join(",");
+        let tracks = self.tracks.iter().map(|t| { let clips = t.clips.iter().map(|c| {
+            let crossfade = c
+                .crossfade
+                .as_ref()
+                .map(|f| format!(r#","crossfade":{{"fade_in":{},"fade_out":{}}}"#, f.fade_in_frames, f.fade_out_frames))
+                .unwrap_or_default();
+            format!(r#"{{"id":"{}","source_start":{},"timeline_start":{},"length":{},"gain":{},"channel_mapping":"mono_to_mono"{}}}"#, esc(&c.id), c.source_start_frame, c.timeline_start_frame, c.frame_length, c.gain, crossfade)
+        }).collect::<Vec<_>>().join(","); format!(r#"{{"id":"{}","source_reference":"{}","clips":[{}]}}"#, esc(&t.id), esc(&t.source_reference), clips) }).collect::<Vec<_>>().join(",");
         format!(
             r#"{{"version":{},"sample_rate":{},"tracks":[{}]}}"#,
             self.version, self.sample_rate, tracks
@@ -173,6 +348,268 @@ impl Project {
             .map(parse_track)
             .collect::<Result<Vec<_>, _>>()?;
         Project::new(sample_rate, tracks)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct HistoryEntry {
+    command: ClipEditCommand,
+    before: Project,
+    after: Project,
+}
+
+#[derive(Debug, Clone)]
+pub struct EditHistory {
+    current: Project,
+    undo: Vec<HistoryEntry>,
+    redo: Vec<HistoryEntry>,
+    limit: usize,
+}
+
+impl EditHistory {
+    pub fn new(project: Project, limit: usize) -> Self {
+        Self {
+            current: project,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            limit,
+        }
+    }
+
+    pub fn current(&self) -> &Project {
+        &self.current
+    }
+
+    pub fn execute(&mut self, command: ClipEditCommand) -> Result<&Project, ProjectError> {
+        let after = command.apply(&self.current)?;
+        let before = self.current.clone();
+        if self.limit > 0 {
+            if let Some(last) = self.undo.last_mut() {
+                if can_coalesce(&last.command, &command) {
+                    last.after = after.clone();
+                    last.command = command;
+                    self.current = after;
+                    self.redo.clear();
+                    return Ok(&self.current);
+                }
+            }
+            self.undo.push(HistoryEntry {
+                command,
+                before,
+                after: after.clone(),
+            });
+            if self.undo.len() > self.limit {
+                self.undo.remove(0);
+            }
+        }
+        self.current = after;
+        self.redo.clear();
+        Ok(&self.current)
+    }
+
+    pub fn undo(&mut self) -> Option<&Project> {
+        let entry = self.undo.pop()?;
+        self.current = entry.before.clone();
+        self.redo.push(entry);
+        Some(&self.current)
+    }
+
+    pub fn redo(&mut self) -> Option<&Project> {
+        let entry = self.redo.pop()?;
+        self.current = entry.after.clone();
+        self.undo.push(entry);
+        if self.undo.len() > self.limit {
+            self.undo.remove(0);
+        }
+        Some(&self.current)
+    }
+
+    pub fn undo_depth(&self) -> usize {
+        self.undo.len()
+    }
+
+    pub fn redo_depth(&self) -> usize {
+        self.redo.len()
+    }
+}
+
+fn can_coalesce(previous: &ClipEditCommand, next: &ClipEditCommand) -> bool {
+    match (previous, next) {
+        (
+            ClipEditCommand::Gain {
+                track_id: previous_track,
+                clip_id: previous_clip,
+                ..
+            },
+            ClipEditCommand::Gain {
+                track_id: next_track,
+                clip_id: next_clip,
+                ..
+            },
+        ) => previous_track == next_track && previous_clip == next_clip,
+        _ => false,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RecoveryStore {
+    directory: PathBuf,
+    max_generations: usize,
+}
+
+impl RecoveryStore {
+    pub fn new(
+        directory: impl Into<PathBuf>,
+        max_generations: usize,
+    ) -> Result<Self, ProjectError> {
+        let directory = directory.into();
+        fs::create_dir_all(&directory)?;
+        Ok(Self {
+            directory,
+            max_generations: max_generations.max(1),
+        })
+    }
+
+    pub fn generation_path(&self, generation: u64) -> PathBuf {
+        self.directory.join(format!("generation-{generation}.json"))
+    }
+
+    pub fn write_generation(&self, project: &Project) -> Result<u64, ProjectError> {
+        let _lock = RECOVERY_WRITE_LOCK
+            .lock()
+            .map_err(|_| ProjectError::InvalidDocument("recovery write lock poisoned".into()))?;
+        let next = self
+            .latest_generation()?
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| ProjectError::InvalidDocument("generation overflow".into()))?;
+        let path = self.generation_path(next);
+        let mut tmp = path.clone();
+        let file_id = TEMP_FILE_ID.fetch_add(1, Ordering::Relaxed);
+        tmp.set_extension(format!("tmp-{}-{}", std::process::id(), file_id));
+        if let Err(error) = fs::write(&tmp, project.to_json()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(error.into());
+        }
+        if let Err(error) = atomic_replace(&tmp, &path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(error.into());
+        }
+        let _ = self.prune_generations(next);
+        Ok(next)
+    }
+
+    pub fn recover(&self) -> Result<Project, ProjectError> {
+        let _lock = RECOVERY_WRITE_LOCK
+            .lock()
+            .map_err(|_| ProjectError::InvalidDocument("recovery write lock poisoned".into()))?;
+        let mut generations = self.generations()?;
+        generations.sort_unstable_by(|a, b| b.cmp(a));
+        let mut found = false;
+        for generation in generations {
+            found = true;
+            if let Ok(project) = Project::load(&self.generation_path(generation)) {
+                return Ok(project);
+            }
+        }
+        if found {
+            Err(ProjectError::InvalidDocument(
+                "no valid recovery generation".into(),
+            ))
+        } else {
+            Err(ProjectError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                "no recovery generation",
+            )))
+        }
+    }
+
+    fn latest_generation(&self) -> Result<Option<u64>, ProjectError> {
+        Ok(self.generations()?.into_iter().max())
+    }
+
+    fn generations(&self) -> Result<Vec<u64>, ProjectError> {
+        let mut generations = Vec::new();
+        for entry in fs::read_dir(&self.directory)? {
+            let entry = entry?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Some(number) = name
+                .strip_prefix("generation-")
+                .and_then(|name| name.strip_suffix(".json"))
+            else {
+                continue;
+            };
+            if let Ok(generation) = number.parse() {
+                generations.push(generation);
+            }
+        }
+        Ok(generations)
+    }
+
+    fn prune_generations(&self, latest: u64) -> Result<(), ProjectError> {
+        let minimum = latest.saturating_sub(self.max_generations as u64 - 1);
+        for generation in self.generations()? {
+            if generation < minimum {
+                fs::remove_file(self.generation_path(generation))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn atomic_replace(from: &Path, to: &Path) -> io::Result<()> {
+    fs::rename(from, to)
+}
+
+#[cfg(windows)]
+fn atomic_replace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
+    let from: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+    let to: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+    let replaced = unsafe {
+        MoveFileExW(
+            from.as_ptr(),
+            to.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if replaced == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn MoveFileExW(existing_file_name: *const u16, new_file_name: *const u16, flags: u32) -> i32;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_atomic_replace_keeps_existing_project() {
+        let directory =
+            std::env::temp_dir().join(format!("maustudio-atomic-replace-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        let destination = directory.join("project.json");
+        let source = directory.join("replacement.tmp");
+        let project = Project::new(48_000, Vec::new()).unwrap();
+        project.save(&destination).unwrap();
+
+        assert!(atomic_replace(&source, &destination).is_err());
+        assert_eq!(Project::load(&destination).unwrap(), project);
+        let _ = fs::remove_dir_all(directory);
     }
 }
 
@@ -253,14 +690,23 @@ fn parse_track(v: &Json) -> JResult<Track> {
                     "unsupported channel mapping".into(),
                 ));
             }
-            Clip::new(
+            let mut clip = Clip::new(
                 c.string("id")?.to_owned(),
                 c.usize("source_start")?,
                 c.usize("timeline_start")?,
                 c.usize("length")?,
                 c.f32("gain")?,
                 ChannelMapping::MonoToMono,
-            )
+            )?;
+            if let Ok(crossfade) = c.field("crossfade") {
+                let crossfade = Crossfade {
+                    fade_in_frames: crossfade.usize("fade_in")?,
+                    fade_out_frames: crossfade.usize("fade_out")?,
+                };
+                validate_crossfade(&crossfade, clip.frame_length)?;
+                clip.crossfade = Some(crossfade);
+            }
+            Ok(clip)
         })
         .collect::<JResult<Vec<_>>>()?;
     Ok(Track::new(id, clips, source))
@@ -384,9 +830,42 @@ impl<'a> JsonParser<'a> {
                     match e {
                         b'"' => out.push('"'),
                         b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000c}'),
                         b'n' => out.push('\n'),
                         b'r' => out.push('\r'),
                         b't' => out.push('\t'),
+                        b'u' => {
+                            let code = self.hex4()?;
+                            let code = if (0xd800..=0xdbff).contains(&code) {
+                                if self.s.get(self.i..self.i + 2) != Some(b"\\u") {
+                                    return Err(ProjectError::InvalidDocument(
+                                        "invalid unicode escape".into(),
+                                    ));
+                                }
+                                self.i += 2;
+                                let low = self.hex4()?;
+                                if !(0xdc00..=0xdfff).contains(&low) {
+                                    return Err(ProjectError::InvalidDocument(
+                                        "invalid unicode escape".into(),
+                                    ));
+                                }
+                                0x1_0000 + ((code - 0xd800) << 10) + (low - 0xdc00)
+                            } else if (0xdc00..=0xdfff).contains(&code) {
+                                return Err(ProjectError::InvalidDocument(
+                                    "invalid unicode escape".into(),
+                                ));
+                            } else {
+                                code
+                            };
+                            let Some(character) = char::from_u32(code) else {
+                                return Err(ProjectError::InvalidDocument(
+                                    "invalid unicode escape".into(),
+                                ));
+                            };
+                            out.push(character);
+                        }
                         _ => {
                             return Err(ProjectError::InvalidDocument("unsupported escape".into()))
                         }
@@ -395,10 +874,57 @@ impl<'a> JsonParser<'a> {
                 b if b < 0x20 => {
                     return Err(ProjectError::InvalidDocument("invalid string".into()))
                 }
-                b => out.push(b as char),
+                0x20..=0x7f => out.push(b as char),
+                0xc2..=0xdf | 0xe0..=0xef | 0xf0..=0xf4 => {
+                    let start = self.i - 1;
+                    let width = if b <= 0xdf {
+                        2
+                    } else if b <= 0xef {
+                        3
+                    } else {
+                        4
+                    };
+                    let end = start + width;
+                    let bytes = self.s.get(start..end).ok_or_else(|| {
+                        ProjectError::InvalidDocument("invalid utf-8 string".into())
+                    })?;
+                    let text = std::str::from_utf8(bytes).map_err(|_| {
+                        ProjectError::InvalidDocument("invalid utf-8 string".into())
+                    })?;
+                    let character = text.chars().next().ok_or_else(|| {
+                        ProjectError::InvalidDocument("invalid utf-8 string".into())
+                    })?;
+                    out.push(character);
+                    self.i = end;
+                }
+                _ => return Err(ProjectError::InvalidDocument("invalid utf-8 string".into())),
             }
         }
         Err(ProjectError::InvalidDocument("unterminated string".into()))
+    }
+    fn hex4(&mut self) -> JResult<u32> {
+        let start = self.i;
+        let end = start + 4;
+        let digits = self
+            .s
+            .get(start..end)
+            .ok_or_else(|| ProjectError::InvalidDocument("invalid unicode escape".into()))?;
+        self.i = end;
+        let mut value = 0;
+        for &digit in digits {
+            value = value * 16
+                + match digit {
+                    b'0'..=b'9' => u32::from(digit - b'0'),
+                    b'a'..=b'f' => u32::from(digit - b'a' + 10),
+                    b'A'..=b'F' => u32::from(digit - b'A' + 10),
+                    _ => {
+                        return Err(ProjectError::InvalidDocument(
+                            "invalid unicode escape".into(),
+                        ))
+                    }
+                };
+        }
+        Ok(value)
     }
     fn number(&mut self) -> JResult<String> {
         let start = self.i;
