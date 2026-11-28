@@ -1,8 +1,10 @@
-﻿[package]
+[package]
 name = "host-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-
+[lib]
+path = "src/lib.rs"
 [dependencies]
+audio-core = { path = "../audio-core" }
 project-core = { path = "../project-core" }
