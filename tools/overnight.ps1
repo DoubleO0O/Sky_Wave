@@ -42,10 +42,12 @@ function Invoke-Codex([string]$Worktree,[string]$Prompt,[string]$LogPath,[string
   Write-Log "Codex start mode=$Mode path=$Worktree"
   $stdinFile = "$promptFile.stdin"
   Copy-Item -LiteralPath $promptFile -Destination $stdinFile -Force
-  $errFile = "$LogPath.stderr"
-  $proc = Start-Process -FilePath 'codex' -ArgumentList $args -WorkingDirectory $Worktree -NoNewWindow -PassThru -Wait -RedirectStandardInput $stdinFile -RedirectStandardOutput $LogPath -RedirectStandardError $errFile
+  $runLog = "$LogPath.run-$([guid]::NewGuid().ToString('N'))"
+  $errFile = "$runLog.stderr"
+  $proc = Start-Process -FilePath 'codex' -ArgumentList $args -WorkingDirectory $Worktree -NoNewWindow -PassThru -Wait -RedirectStandardInput $stdinFile -RedirectStandardOutput $runLog -RedirectStandardError $errFile
+  if(Test-Path $runLog){ Get-Content -LiteralPath $runLog | Add-Content -LiteralPath $LogPath }
   if(Test-Path $errFile){ Get-Content -LiteralPath $errFile | Add-Content -LiteralPath $LogPath }
-  Remove-Item -Force $promptFile,$stdinFile,$errFile -ErrorAction SilentlyContinue
+  Remove-Item -Force $promptFile,$stdinFile,$runLog,$errFile -ErrorAction SilentlyContinue
   $code = $proc.ExitCode
   Write-Log "Codex exit=$code mode=$Mode path=$Worktree"
   return $code
