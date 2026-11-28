@@ -14,6 +14,7 @@ pub enum AudioError {
     AlreadyRunning,
     CallbackInUse,
     InvalidBufferPeriod,
+    BufferAllocationFailed,
     WasapiUnavailable,
 }
 
@@ -69,7 +70,10 @@ pub trait AudioDevice {
 
 pub trait AudioStream {
     fn config(&self) -> AudioConfig;
-    fn start(&mut self, callback: &mut dyn FnMut(&mut [f32])) -> Result<(), AudioError>;
+    fn start(
+        &mut self,
+        callback: Box<dyn FnMut(&mut [f32]) + Send + 'static>,
+    ) -> Result<(), AudioError>;
     fn stop(&mut self) -> Result<(), AudioError>;
     fn state(&self) -> StreamState;
 }
@@ -91,7 +95,7 @@ impl DummyAudioDevice {
 pub struct DummyAudioStream {
     config: AudioConfig,
     state: StreamState,
-    callback_owned: bool,
+    callback: Option<Box<dyn FnMut(&mut [f32]) + Send + 'static>>,
     completed_callbacks: usize,
 }
 
@@ -112,7 +116,7 @@ impl AudioDevice for DummyAudioDevice {
                 ..requested
             },
             state: StreamState::Stopped,
-            callback_owned: false,
+            callback: None,
             completed_callbacks: 0,
         })
     }
@@ -122,11 +126,14 @@ impl AudioStream for DummyAudioStream {
     fn config(&self) -> AudioConfig {
         self.config
     }
-    fn start(&mut self, callback: &mut dyn FnMut(&mut [f32])) -> Result<(), AudioError> {
+    fn start(
+        &mut self,
+        callback: Box<dyn FnMut(&mut [f32]) + Send + 'static>,
+    ) -> Result<(), AudioError> {
         if self.state == StreamState::Running {
             return Err(AudioError::AlreadyRunning);
         }
-        if self.callback_owned {
+        if self.callback.is_some() {
             return Err(AudioError::CallbackInUse);
         }
         let buffer_len = self
@@ -134,11 +141,19 @@ impl AudioStream for DummyAudioStream {
             .buffer_period_frames
             .checked_mul(self.config.channels as usize)
             .ok_or(AudioError::InvalidBufferPeriod)?;
-        let mut buffer = vec![0.0; buffer_len];
+        let mut buffer = Vec::new();
+        buffer
+            .try_reserve_exact(buffer_len)
+            .map_err(|_| AudioError::BufferAllocationFailed)?;
+        buffer.resize(buffer_len, 0.0);
 
-        self.callback_owned = true;
+        self.callback = Some(callback);
         self.state = StreamState::Running;
         let callback_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let callback = self
+                .callback
+                .as_mut()
+                .expect("callback is stored before invocation");
             callback(&mut buffer);
         }));
         match callback_result {
@@ -148,14 +163,14 @@ impl AudioStream for DummyAudioStream {
             }
             Err(payload) => {
                 self.state = StreamState::Stopped;
-                self.callback_owned = false;
+                self.callback.take();
                 std::panic::resume_unwind(payload);
             }
         }
     }
     fn stop(&mut self) -> Result<(), AudioError> {
         self.state = StreamState::Stopped;
-        self.callback_owned = false;
+        self.callback.take();
         Ok(())
     }
     fn state(&self) -> StreamState {
@@ -168,7 +183,7 @@ impl DummyAudioStream {
         self.completed_callbacks
     }
     pub fn callback_is_owned(&self) -> bool {
-        self.callback_owned
+        self.callback.is_some()
     }
 }
 
