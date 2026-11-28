@@ -6,5 +6,6 @@ ops/locks/
 ops/target-*
 ops/interrupted/
 ops/prompt-*
+.learnings/
 *.local
 *.tmp
