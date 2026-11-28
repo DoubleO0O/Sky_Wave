@@ -57,20 +57,31 @@ fn stop_children(children: &mut [Child]) {
     for child in children.iter_mut() {
         let _ = child.kill();
     }
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        let mut all_finished = true;
-        for child in children.iter_mut() {
+    for (index, child) in children.iter_mut().enumerate() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
             match child.try_wait() {
-                Ok(Some(_)) => {}
-                Ok(None) => all_finished = false,
-                Err(_) => {}
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                Ok(None) => panic!("child {index} did not exit after termination"),
+                Err(error) => panic!("failed to reap child {index}: {error}"),
             }
         }
-        if all_finished || Instant::now() >= deadline {
-            return;
+    }
+}
+
+fn wait_for_child_status(
+    child: &mut Child,
+    timeout: Duration,
+) -> Result<std::process::ExitStatus, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            Ok(None) => return Err("timed out waiting for child".into()),
+            Err(error) => return Err(format!("failed waiting for child: {error}")),
         }
-        thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -354,6 +365,8 @@ fn recovery_store_allocates_distinct_generations_across_processes() {
                 "--ignored",
                 "--nocapture",
             ])
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("MAUSTUDIO_RECOVERY_DIR", &dir)
             .env("MAUSTUDIO_RECOVERY_READY", &ready)
             .env("MAUSTUDIO_RECOVERY_START", &start)
@@ -454,6 +467,8 @@ fn recovery_store_does_not_block_on_a_stale_lock_directory() {
             "--ignored",
             "--nocapture",
         ])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("MAUSTUDIO_RECOVERY_DIR", &dir)
         .env("MAUSTUDIO_RECOVERY_READY", &ready)
         .env("MAUSTUDIO_RECOVERY_START", &start)
@@ -464,11 +479,26 @@ fn recovery_store_does_not_block_on_a_stale_lock_directory() {
     let result = (|| -> Result<(), String> {
         wait_for_path(&ready, Duration::from_secs(5))?;
         fs::write(&start, b"go").map_err(|error| format!("failed to release writer: {error}"))?;
-        wait_for_children(std::slice::from_mut(&mut child), Duration::from_secs(5))?;
-        let project = Project::load(&dir.join("generation-1.json"))
-            .map_err(|error| format!("failed to load generated project: {error:?}"))?;
-        if project.tracks[0].clips[0].timeline_start_frame != 303 {
-            return Err("stale lock writer produced the wrong payload".into());
+        let status = wait_for_child_status(&mut child, Duration::from_secs(5))?;
+        #[cfg(unix)]
+        {
+            if status.success() {
+                return Err("legacy lock directory was accepted instead of failing closed".into());
+            }
+            if dir.join("generation-1.json").exists() {
+                return Err("legacy lock directory allowed a generation write".into());
+            }
+        }
+        #[cfg(windows)]
+        {
+            if !status.success() {
+                return Err(format!("Windows stale-lock writer failed with {status}"));
+            }
+            let project = Project::load(&dir.join("generation-1.json"))
+                .map_err(|error| format!("failed to load generated project: {error:?}"))?;
+            if project.tracks[0].clips[0].timeline_start_frame != 303 {
+                return Err("stale lock writer produced the wrong payload".into());
+            }
         }
         Ok(())
     })();

@@ -21,7 +21,8 @@
 3. 在恢复目录使用 OS 级锁保护“读取最新 generation → 分配下一代 → 写入并清理”整个临界区，同时在两个持久化入口调用同一个验证函数；选择此方案，因为它直接覆盖审查指出的根因，改动最小且能用跨进程测试验证。
 
 ## Decisions
-- 使用恢复目录内的锁文件作为跨进程互斥；锁必须以独占创建方式取得，并在离开临界区后删除。
+- Unix 使用持久 `.recovery.lock` 普通文件并通过 RAII `flock(LOCK_EX)` 互斥；Windows 使用由规范化恢复目录派生的命名 Mutex。两者都覆盖“读取最新 generation → 分配下一代 → 原子写入 → 清理”的完整临界区。
+- Unix 不再兼容旧版 `.recovery.lock` 目录锁：若发现该路径为目录则直接返回 I/O 错误，避免与旧协议形成两套并行锁。
 - `Project::validate` 作为统一持久化前检查；非法公开字段返回 `ProjectError::InvalidDocument`。
 - `prune_generations` 的 I/O 错误直接传播。
 - 恢复 `tools/overnight.ps1` 到 M2 基线，避免无关控制器行为进入功能提交。

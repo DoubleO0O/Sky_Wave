@@ -519,24 +519,92 @@ impl RecoveryLock {
         #[cfg(unix)]
         {
             let path = directory.join(".recovery.lock");
-            let file = match fs::OpenOptions::new()
+            let file = fs::OpenOptions::new()
                 .create(true)
                 .read(true)
                 .write(true)
-                .open(&path)
-            {
-                Ok(file) => file,
-                Err(error) if error.kind() == io::ErrorKind::IsADirectory => fs::OpenOptions::new()
-                    .create(true)
-                    .read(true)
-                    .write(true)
-                    .open(directory.join(".recovery.lockfile"))?,
-                Err(error) => return Err(error),
-            };
+                .open(&path)?;
             if unsafe { flock(file.as_raw_fd(), LOCK_EX) } != 0 {
                 return Err(io::Error::last_os_error());
             }
             Ok(Self { file })
+        }
+
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = directory;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "recovery locking is unsupported on this platform",
+            ))
+        }
+    }
+
+    #[cfg(test)]
+    fn try_acquire(directory: &Path) -> io::Result<Option<Self>> {
+        #[cfg(windows)]
+        {
+            let name = recovery_mutex_name(directory)?;
+            let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+            if handle.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            match unsafe { WaitForSingleObject(handle, 0) } {
+                WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Some(Self { handle })),
+                WAIT_TIMEOUT => {
+                    unsafe {
+                        CloseHandle(handle);
+                    }
+                    Ok(None)
+                }
+                WAIT_FAILED => {
+                    let error = io::Error::last_os_error();
+                    unsafe {
+                        CloseHandle(handle);
+                    }
+                    Err(error)
+                }
+                result => {
+                    unsafe {
+                        CloseHandle(handle);
+                    }
+                    Err(io::Error::new(
+                        io::ErrorKind::Other,
+                        format!("WaitForSingleObject returned {result:#x}"),
+                    ))
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        {
+            let path = directory.join(".recovery.lock");
+            let file = fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .open(&path)?;
+            match unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } {
+                0 => Ok(Some(Self { file })),
+                -1 => {
+                    let error = io::Error::last_os_error();
+                    if error.kind() == io::ErrorKind::WouldBlock {
+                        Ok(None)
+                    } else {
+                        Err(error)
+                    }
+                }
+                result => Err(io::Error::other(format!("flock returned {result}"))),
+            }
+        }
+
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = directory;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "recovery locking is unsupported on this platform",
+            ))
         }
     }
 }
@@ -561,6 +629,12 @@ const LOCK_EX: i32 = 2;
 
 #[cfg(unix)]
 const LOCK_UN: i32 = 8;
+
+#[cfg(unix)]
+const LOCK_NB: i32 = 4;
+
+#[cfg(all(windows, test))]
+const WAIT_TIMEOUT: u32 = 0x0000_0102;
 
 #[cfg(unix)]
 unsafe extern "C" {
@@ -754,6 +828,132 @@ mod tests {
         assert!(atomic_replace(&source, &destination).is_err());
         assert_eq!(Project::load(&destination).unwrap(), project);
         let _ = fs::remove_dir_all(directory);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn recovery_lock_blocks_a_second_process_until_the_first_releases_it() {
+        let directory = std::env::temp_dir().join(format!(
+            "maustudio-recovery-lock-process-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        let ready = directory.join("ready");
+        let start = directory.join("start");
+        let blocked = directory.join("blocked");
+        let acquired = directory.join("acquired");
+        let release = directory.join("release");
+        let _lock = RecoveryLock::acquire(&directory).unwrap();
+        let executable = std::env::current_exe().unwrap();
+        let mut child = std::process::Command::new(executable)
+            .args([
+                "--exact",
+                "tests::recovery_lock_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("MAUSTUDIO_LOCK_DIR", &directory)
+            .env("MAUSTUDIO_LOCK_READY", &ready)
+            .env("MAUSTUDIO_LOCK_START", &start)
+            .env("MAUSTUDIO_LOCK_BLOCKED", &blocked)
+            .env("MAUSTUDIO_LOCK_ACQUIRED", &acquired)
+            .env("MAUSTUDIO_LOCK_RELEASE", &release)
+            .spawn()
+            .unwrap();
+
+        let result = (|| -> Result<(), String> {
+            wait_for_test_path(&ready)?;
+            fs::write(&start, b"go").map_err(|error| error.to_string())?;
+            wait_for_test_path(&blocked)?;
+            if acquired.exists() {
+                return Err(
+                    "child acquired the recovery lock before the first owner released it".into(),
+                );
+            }
+            if child
+                .try_wait()
+                .map_err(|error| error.to_string())?
+                .is_some()
+            {
+                return Err(
+                    "child exited while the first owner still held the recovery lock".into(),
+                );
+            }
+            drop(_lock);
+            fs::write(&release, b"go").map_err(|error| error.to_string())?;
+            wait_for_child(&mut child)
+        })();
+        if result.is_err() {
+            let _ = fs::write(&start, b"stop");
+            let _ = fs::write(&release, b"stop");
+            let _ = child.kill();
+            let cleanup_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if std::time::Instant::now() < cleanup_deadline => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Ok(None) => panic!("lock child did not exit after termination"),
+                    Err(error) => panic!("failed to reap lock child: {error}"),
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(directory);
+        result.unwrap();
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    #[ignore]
+    fn recovery_lock_child() {
+        let directory = PathBuf::from(std::env::var_os("MAUSTUDIO_LOCK_DIR").unwrap());
+        let ready = PathBuf::from(std::env::var_os("MAUSTUDIO_LOCK_READY").unwrap());
+        let start = PathBuf::from(std::env::var_os("MAUSTUDIO_LOCK_START").unwrap());
+        let blocked = PathBuf::from(std::env::var_os("MAUSTUDIO_LOCK_BLOCKED").unwrap());
+        let acquired = PathBuf::from(std::env::var_os("MAUSTUDIO_LOCK_ACQUIRED").unwrap());
+        let release = PathBuf::from(std::env::var_os("MAUSTUDIO_LOCK_RELEASE").unwrap());
+        fs::write(&ready, b"ready").unwrap();
+        wait_for_test_path(&start).unwrap();
+        match RecoveryLock::try_acquire(&directory).unwrap() {
+            Some(lock) => {
+                drop(lock);
+                fs::write(&acquired, b"acquired-before-release").unwrap();
+                return;
+            }
+            None => fs::write(&blocked, b"blocked").unwrap(),
+        }
+        let _lock = RecoveryLock::acquire(&directory).unwrap();
+        fs::write(&acquired, b"acquired").unwrap();
+        wait_for_test_path(&release).unwrap();
+    }
+
+    fn wait_for_test_path(path: &Path) -> Result<(), String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !path.exists() {
+            if std::time::Instant::now() >= deadline {
+                return Err(format!("timed out waiting for {}", path.display()));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Ok(())
+    }
+
+    fn wait_for_child(child: &mut std::process::Child) -> Result<(), String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match child.try_wait().map_err(|error| error.to_string())? {
+                Some(status) if status.success() => return Ok(()),
+                Some(status) => return Err(format!("lock child exited with {status}")),
+                None if std::time::Instant::now() >= deadline => {
+                    return Err("timed out waiting for lock child".into());
+                }
+                None => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        }
     }
 
     #[cfg(windows)]

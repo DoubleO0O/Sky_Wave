@@ -50,8 +50,8 @@ Run: `cargo test -p project-core --test project --offline`
 Expected: the new tests fail against the current implementation for the identified reasons.
 
 - [ ] **Step 3: Implement the smallest fixes**
-  - Implement an OS-level lock scoped to the recovery directory around latest-generation allocation, atomic write, and pruning; use exclusive lock-file creation and clean it up on all paths.
-  - Call the shared project validation method from `Project::save` and `RecoveryStore::write_generation` before `to_json`.
+  - Implement an OS-level lock scoped to the recovery directory around latest-generation allocation, atomic write, and pruning. On Unix use a persistent `.recovery.lock` file with RAII `flock`; on Windows use a named Mutex. If Unix finds the legacy `.recovery.lock` directory, fail closed rather than switching to a second lock identity.
+  - Call the shared project validation method from `Project::save` and `RecoveryStore::write_generation`.
   - Propagate pruning errors instead of discarding them.
   - Restore `tools/overnight.ps1` from the M2 base commit.
 
