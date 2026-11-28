@@ -294,7 +294,10 @@ impl Project {
             .as_nanos();
         let file_id = TEMP_FILE_ID.fetch_add(1, Ordering::Relaxed);
         tmp.set_extension(format!("tmp-{}-{}-{}", std::process::id(), suffix, file_id));
-        fs::write(&tmp, self.to_json())?;
+        if let Err(error) = fs::write(&tmp, self.to_json()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(error.into());
+        }
         if let Err(error) = atomic_replace(&tmp, path) {
             let _ = fs::remove_file(&tmp);
             return Err(error.into());
@@ -476,7 +479,7 @@ impl RecoveryStore {
             .lock()
             .map_err(|_| ProjectError::InvalidDocument("recovery write lock poisoned".into()))?;
         let next = self
-            .latest_generation()
+            .latest_generation()?
             .unwrap_or(0)
             .checked_add(1)
             .ok_or_else(|| ProjectError::InvalidDocument("generation overflow".into()))?;
@@ -484,17 +487,23 @@ impl RecoveryStore {
         let mut tmp = path.clone();
         let file_id = TEMP_FILE_ID.fetch_add(1, Ordering::Relaxed);
         tmp.set_extension(format!("tmp-{}-{}", std::process::id(), file_id));
-        fs::write(&tmp, project.to_json())?;
+        if let Err(error) = fs::write(&tmp, project.to_json()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(error.into());
+        }
         if let Err(error) = atomic_replace(&tmp, &path) {
             let _ = fs::remove_file(&tmp);
             return Err(error.into());
         }
-        self.prune_generations(next)?;
+        let _ = self.prune_generations(next);
         Ok(next)
     }
 
     pub fn recover(&self) -> Result<Project, ProjectError> {
-        let mut generations = self.generations();
+        let _lock = RECOVERY_WRITE_LOCK
+            .lock()
+            .map_err(|_| ProjectError::InvalidDocument("recovery write lock poisoned".into()))?;
+        let mut generations = self.generations()?;
         generations.sort_unstable_by(|a, b| b.cmp(a));
         let mut found = false;
         for generation in generations {
@@ -515,29 +524,33 @@ impl RecoveryStore {
         }
     }
 
-    fn latest_generation(&self) -> Option<u64> {
-        self.generations().into_iter().max()
+    fn latest_generation(&self) -> Result<Option<u64>, ProjectError> {
+        Ok(self.generations()?.into_iter().max())
     }
 
-    fn generations(&self) -> Vec<u64> {
-        let Ok(entries) = fs::read_dir(&self.directory) else {
-            return Vec::new();
-        };
-        entries
-            .filter_map(Result::ok)
-            .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
-            .filter_map(|name| {
-                name.strip_prefix("generation-")?
-                    .strip_suffix(".json")?
-                    .parse()
-                    .ok()
-            })
-            .collect()
+    fn generations(&self) -> Result<Vec<u64>, ProjectError> {
+        let mut generations = Vec::new();
+        for entry in fs::read_dir(&self.directory)? {
+            let entry = entry?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Some(number) = name
+                .strip_prefix("generation-")
+                .and_then(|name| name.strip_suffix(".json"))
+            else {
+                continue;
+            };
+            if let Ok(generation) = number.parse() {
+                generations.push(generation);
+            }
+        }
+        Ok(generations)
     }
 
     fn prune_generations(&self, latest: u64) -> Result<(), ProjectError> {
         let minimum = latest.saturating_sub(self.max_generations as u64 - 1);
-        for generation in self.generations() {
+        for generation in self.generations()? {
             if generation < minimum {
                 fs::remove_file(self.generation_path(generation))?;
             }
@@ -817,9 +830,42 @@ impl<'a> JsonParser<'a> {
                     match e {
                         b'"' => out.push('"'),
                         b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000c}'),
                         b'n' => out.push('\n'),
                         b'r' => out.push('\r'),
                         b't' => out.push('\t'),
+                        b'u' => {
+                            let code = self.hex4()?;
+                            let code = if (0xd800..=0xdbff).contains(&code) {
+                                if self.s.get(self.i..self.i + 2) != Some(b"\\u") {
+                                    return Err(ProjectError::InvalidDocument(
+                                        "invalid unicode escape".into(),
+                                    ));
+                                }
+                                self.i += 2;
+                                let low = self.hex4()?;
+                                if !(0xdc00..=0xdfff).contains(&low) {
+                                    return Err(ProjectError::InvalidDocument(
+                                        "invalid unicode escape".into(),
+                                    ));
+                                }
+                                0x1_0000 + ((code - 0xd800) << 10) + (low - 0xdc00)
+                            } else if (0xdc00..=0xdfff).contains(&code) {
+                                return Err(ProjectError::InvalidDocument(
+                                    "invalid unicode escape".into(),
+                                ));
+                            } else {
+                                code
+                            };
+                            let Some(character) = char::from_u32(code) else {
+                                return Err(ProjectError::InvalidDocument(
+                                    "invalid unicode escape".into(),
+                                ));
+                            };
+                            out.push(character);
+                        }
                         _ => {
                             return Err(ProjectError::InvalidDocument("unsupported escape".into()))
                         }
@@ -828,10 +874,57 @@ impl<'a> JsonParser<'a> {
                 b if b < 0x20 => {
                     return Err(ProjectError::InvalidDocument("invalid string".into()))
                 }
-                b => out.push(b as char),
+                0x20..=0x7f => out.push(b as char),
+                0xc2..=0xdf | 0xe0..=0xef | 0xf0..=0xf4 => {
+                    let start = self.i - 1;
+                    let width = if b <= 0xdf {
+                        2
+                    } else if b <= 0xef {
+                        3
+                    } else {
+                        4
+                    };
+                    let end = start + width;
+                    let bytes = self.s.get(start..end).ok_or_else(|| {
+                        ProjectError::InvalidDocument("invalid utf-8 string".into())
+                    })?;
+                    let text = std::str::from_utf8(bytes).map_err(|_| {
+                        ProjectError::InvalidDocument("invalid utf-8 string".into())
+                    })?;
+                    let character = text.chars().next().ok_or_else(|| {
+                        ProjectError::InvalidDocument("invalid utf-8 string".into())
+                    })?;
+                    out.push(character);
+                    self.i = end;
+                }
+                _ => return Err(ProjectError::InvalidDocument("invalid utf-8 string".into())),
             }
         }
         Err(ProjectError::InvalidDocument("unterminated string".into()))
+    }
+    fn hex4(&mut self) -> JResult<u32> {
+        let start = self.i;
+        let end = start + 4;
+        let digits = self
+            .s
+            .get(start..end)
+            .ok_or_else(|| ProjectError::InvalidDocument("invalid unicode escape".into()))?;
+        self.i = end;
+        let mut value = 0;
+        for &digit in digits {
+            value = value * 16
+                + match digit {
+                    b'0'..=b'9' => u32::from(digit - b'0'),
+                    b'a'..=b'f' => u32::from(digit - b'a' + 10),
+                    b'A'..=b'F' => u32::from(digit - b'A' + 10),
+                    _ => {
+                        return Err(ProjectError::InvalidDocument(
+                            "invalid unicode escape".into(),
+                        ))
+                    }
+                };
+        }
+        Ok(value)
     }
     fn number(&mut self) -> JResult<String> {
         let start = self.i;
