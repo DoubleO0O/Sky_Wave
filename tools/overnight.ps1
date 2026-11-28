@@ -79,6 +79,21 @@ function Invoke-Verify([string]$Worktree,[string]$Task) {
     return $true
   } finally { Pop-Location }
 }
+function Get-ReviewVerdict([string]$ReviewPath) {
+  if(-not (Test-Path -LiteralPath $ReviewPath)) { return $null }
+  $verdict = $null
+  foreach($line in Get-Content -LiteralPath $ReviewPath) {
+    try {
+      $event = $line | ConvertFrom-Json -ErrorAction Stop
+      if($event.type -eq 'item.completed' -and $event.item.type -in @('agent_message','final_answer')) {
+        $text = [string]$event.item.text
+        $match = [regex]::Match($text, '(?m)^\s*VERDICT:\s*(PASS|FAIL)\s*$')
+        if($match.Success) { $verdict = $match.Groups[1].Value }
+      }
+    } catch {}
+  }
+  return $verdict
+}
 function Invoke-Task($State,$Task) {
   $branch = "auto/$Task"
   $wt = Join-Path $Worktrees $Task
@@ -108,10 +123,11 @@ function Invoke-Task($State,$Task) {
   $head = (git -C $wt rev-parse HEAD).Trim()
   $changed = git -C $wt diff --name-only $base $head
   if([string]::IsNullOrWhiteSpace(($changed -join ''))) { Set-TaskState $State $Task 'blocked' 'Codex produced no diff' | Out-Null; return $false }
+  $reviewBase = (git -C $Root merge-base main $head).Trim()
   $reviewPrompt = @"
 You are the independent reviewer for Maustudio task '$Task'.
 Read the task contract at D:\Studio\Maustudio\tasks\$Task.md.
-Review the diff from commit $base to HEAD in this worktree. Do not modify files.
+Review the diff from commit $reviewBase to HEAD in this worktree. Do not modify files.
 Use static inspection only: do NOT run cargo, rustc, clippy, builds, tests, or any command that writes target files. The controller performs those verification commands separately.
 Check scope, correctness, tests present, Rust safety, deterministic behavior, persistence/error semantics, and whether the task is ready to merge.
 At the end print exactly one line: VERDICT: PASS or VERDICT: FAIL.
@@ -119,20 +135,24 @@ If FAIL, list concrete findings and the smallest required fix.
 "@
   $reviewLog = Join-Path $Logs "$Task-review.log"
   $reviewCode = Invoke-Codex $wt $reviewPrompt $reviewLog 'read'
-     if($reviewCode -ne 0 -or -not (Select-String -LiteralPath $reviewLog -Pattern 'VERDICT: PASS' -Quiet)) {
-     $fixPrompt = @"
+  $verdict = Get-ReviewVerdict $reviewLog
+  if($reviewCode -ne 0 -or $verdict -ne 'PASS') {
+    $fixPrompt = @"
 You are fixing the existing implementation for Maustudio task '$Task'.
 Read the task contract at D:\Studio\Maustudio\tasks\$Task.md and the independent review at $reviewLog.
 Implement only the smallest fixes required by the review findings. Add regression tests for each fixed behavior. Do not broaden scope, do not spawn agents, and do not remove existing tests. Run formatting, workspace tests, and workspace build offline, inspect the diff, and commit with a clear fix message.
 "@
-     $fixLog = Join-Path $Logs "$Task-review-fix.log"
-     $fixCode = Invoke-Codex $wt $fixPrompt $fixLog 'write'
-     if($fixCode -eq 0) { $reviewCode = Invoke-Codex $wt $reviewPrompt $reviewLog 'read' }
-     if($fixCode -ne 0 -or $reviewCode -ne 0 -or -not (Select-String -LiteralPath $reviewLog -Pattern 'VERDICT: PASS' -Quiet)) {
-       Set-TaskState $State $Task 'blocked' "Independent review failed after bounded fix attempt; see $reviewLog" | Out-Null
-       return $false
-     }
-      }
+    $fixLog = Join-Path $Logs "$Task-review-fix.log"
+    $fixCode = Invoke-Codex $wt $fixPrompt $fixLog 'write'
+    if($fixCode -eq 0) {
+      $reviewCode = Invoke-Codex $wt $reviewPrompt $reviewLog 'read'
+      $verdict = Get-ReviewVerdict $reviewLog
+    }
+    if($fixCode -ne 0 -or $reviewCode -ne 0 -or $verdict -ne 'PASS') {
+      Set-TaskState $State $Task 'blocked' "Independent review verdict=$verdict after bounded fix attempt; see $reviewLog" | Out-Null
+      return $false
+    }
+  }
 
   if(-not (Invoke-Verify $wt $Task)) {
     Set-TaskState $State $Task 'blocked' "Verification failed; see $Reports\$Task-verification.log" | Out-Null
