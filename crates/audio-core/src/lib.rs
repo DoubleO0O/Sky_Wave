@@ -1,3 +1,12 @@
+mod mixer;
+
+pub use mixer::{
+    AutomationInterpolation, AutomationLane, AutomationPoint, Bus, BusId, ChannelMap, ChannelStrip,
+    CompressorSettings, GraphNode, LatencyCompensation, LatencyMetadata, Master, MasterId,
+    MixerError, MixerGraph, NodeRef, Parameter, Return, ReturnId, RouteEdge, RouteId, RouteKind,
+    Send, SendId, Track, TrackId, TrackInput,
+};
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PcmBuffer {
     sample_rate: u32,
@@ -72,7 +81,7 @@ pub trait AudioStream {
     fn config(&self) -> AudioConfig;
     fn start(
         &mut self,
-        callback: Box<dyn FnMut(&mut [f32]) + Send + 'static>,
+        callback: Box<dyn FnMut(&mut [f32]) + std::marker::Send + 'static>,
     ) -> Result<(), AudioError>;
     fn stop(&mut self) -> Result<(), AudioError>;
     fn state(&self) -> StreamState;
@@ -95,7 +104,7 @@ impl DummyAudioDevice {
 pub struct DummyAudioStream {
     config: AudioConfig,
     state: StreamState,
-    callback: Option<Box<dyn FnMut(&mut [f32]) + Send + 'static>>,
+    callback: Option<Box<dyn FnMut(&mut [f32]) + std::marker::Send + 'static>>,
     completed_callbacks: usize,
 }
 
@@ -128,7 +137,7 @@ impl AudioStream for DummyAudioStream {
     }
     fn start(
         &mut self,
-        callback: Box<dyn FnMut(&mut [f32]) + Send + 'static>,
+        callback: Box<dyn FnMut(&mut [f32]) + std::marker::Send + 'static>,
     ) -> Result<(), AudioError> {
         if self.state == StreamState::Running {
             return Err(AudioError::AlreadyRunning);

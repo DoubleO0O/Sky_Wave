@@ -12,4 +12,4 @@ Dependencies point toward domain crates. The host may depend on project and audi
 
 Future audio processing code will use preallocated data, bounded work, and explicit ownership across the audio callback boundary. The real-time path must avoid blocking locks, filesystem and network I/O, heap allocation during processing, and unbounded logging. Project editing, persistence, device management, and other control-plane work belong outside the callback and communicate through bounded, lock-free or message-based interfaces where appropriate.
 
-This bootstrap intentionally contains no real-time engine yet. The boundaries document the direction without claiming audio-host behavior that has not been implemented.
+The mixer graph is currently a deterministic offline/control-plane renderer. Its render methods allocate per render and must not be called from a real-time audio callback. It reports latency metadata but does not implement latency compensation. This boundary does not claim real-time safety or hardware audio-host behavior until a separately tested preallocated callback engine exists.
