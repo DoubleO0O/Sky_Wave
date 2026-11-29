@@ -40,10 +40,33 @@ function Invoke-TaskKill([int]$ProcessId) {
   $output = @(& taskkill.exe /PID $ProcessId /T /F 2>&1)
   [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = $output }
 }
+function Get-ProcessTreeIds([int]$RootProcessId) {
+  $processes = @(Get-CimInstance Win32_Process -ErrorAction Stop | Select-Object ProcessId,ParentProcessId)
+  $ids = [System.Collections.Generic.HashSet[int]]::new()
+  $queue = [System.Collections.Generic.Queue[int]]::new()
+  [void]$ids.Add($RootProcessId)
+  $queue.Enqueue($RootProcessId)
+  while($queue.Count -gt 0) {
+    $parent = $queue.Dequeue()
+    foreach($child in $processes | Where-Object { $_.ParentProcessId -eq $parent }) {
+      $childId = [int]$child.ProcessId
+      if($ids.Add($childId)) { $queue.Enqueue($childId) }
+    }
+  }
+  return @($ids)
+}
 function Stop-CodexProcessTree([System.Diagnostics.Process]$Process,[int]$GraceMs=5000) {
+  $treeIds = @(Get-ProcessTreeIds $Process.Id)
   $result = Invoke-TaskKill $Process.Id
   if($result.ExitCode -ne 0) { throw "taskkill failed for Codex PID $($Process.Id), exit $($result.ExitCode)" }
-  if(-not $Process.WaitForExit($GraceMs) -or -not $Process.HasExited) { throw "Codex process tree did not exit after timeout for PID $($Process.Id)" }
+  if(-not $Process.WaitForExit($GraceMs) -or -not $Process.HasExited) { throw "Codex process did not exit after timeout for PID $($Process.Id)" }
+  $deadline = [DateTime]::UtcNow.AddMilliseconds($GraceMs)
+  do {
+    $alive = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $treeIds -contains [int]$_.ProcessId })
+    if($alive.Count -eq 0) { break }
+    Start-Sleep -Milliseconds 50
+  } while([DateTime]::UtcNow -lt $deadline)
+  if($alive.Count -gt 0) { throw "surviving Codex process tree after timeout for PID $($Process.Id): $(@($alive | ForEach-Object ProcessId) -join ',')" }
   return $result
 }
 function Invoke-Codex([string]$Worktree,[string]$Prompt,[string]$LogPath,[string]$Mode='write',[ValidateRange(0,2147483647)][int]$TimeoutOverrideMs=0,[string]$CodexExecutable=$script:CodexExecutable) {

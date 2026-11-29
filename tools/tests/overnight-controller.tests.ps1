@@ -6,6 +6,8 @@ $checks = @(
   @{ Name = 'waits with bounded timeout'; Pass = $controller -match 'WaitForExit\(\$timeoutMs\)' },
   @{ Name = 'kills timed out process tree'; Pass = $controller -match 'taskkill.*\/T.*\/F' },
   @{ Name = 'checks process tree termination'; Pass = $controller -match 'function Stop-CodexProcessTree' },
+  @{ Name = 'enumerates descendants after kill'; Pass = $controller -match 'function Get-ProcessTreeIds' },
+  @{ Name = 'rejects surviving descendants'; Pass = $controller -match 'surviving Codex process tree' },
   @{ Name = 'isolates attempt files'; Pass = $controller -match 'run-\$\(\[guid\]::NewGuid' },
   @{ Name = 'does not use unbounded wait'; Pass = $controller -notmatch '\-PassThru\s+\-Wait' },
   @{ Name = 'supports library-only test loading'; Pass = $controller -match 'if\(\$LibraryOnly\)' }

@@ -8,5 +8,6 @@ ops/target-*
 ops/interrupted/
 ops/prompt-*
 .learnings/
+.codebase-memory/
 *.local
 *.tmp
