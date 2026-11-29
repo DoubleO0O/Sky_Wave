@@ -4,6 +4,7 @@ members = [
     "crates/project-core",
     "crates/host-app",
     "crates/midi-core",
+    "crates/plugin-core",
 ]
 resolver = "2"
 

@@ -1,4 +1,8 @@
 use audio_core::PcmBuffer;
+use plugin_core::{
+    PluginArchitecture, PluginAvailability, PluginBus, PluginDescriptor, PluginIdentity,
+    PluginParameter, PluginSnapshot, PluginState,
+};
 use project_core::{
     ChannelMapping, Clip, ClipEditCommand, Crossfade, EditHistory, Project, ProjectError,
     RecoveryStore, Track,
@@ -907,4 +911,99 @@ fn rejects_wrong_version_and_trailing_json() {
         Err(ProjectError::InvalidDocument(_))
     ));
     let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn unavailable_plugin_state_roundtrips_without_loss() {
+    let descriptor = PluginDescriptor::new(
+        PluginIdentity::new("厂商", "效果器", "1.2", "uid-123"),
+        PluginArchitecture::Unknown("vendor\"architecture".into()),
+        vec![PluginBus::new("main", 2, 2).unwrap()],
+        vec![PluginParameter::new("mix", 0.75).unwrap()],
+        128,
+    )
+    .unwrap();
+    let state = PluginState::new(
+        vec![0, 1, 254, 255],
+        vec![PluginParameter::new("mix", 0.25).unwrap()],
+    )
+    .unwrap();
+    let snapshot = PluginSnapshot::new(
+        descriptor,
+        PluginAvailability::Unavailable("未安装".into()),
+        state,
+    )
+    .unwrap();
+    let project = Project::new_with_plugins(48_000, vec![], vec![snapshot]).unwrap();
+    let path = std::env::temp_dir().join(format!(
+        "maustudio-plugin-roundtrip-{}.json",
+        std::process::id()
+    ));
+    project.save(&path).unwrap();
+    let loaded = Project::load(&path).unwrap();
+    assert_eq!(loaded.plugins, project.plugins);
+    let _ = fs::remove_file(path);
+}
+
+#[test]
+fn unknown_available_plugin_architecture_is_rejected() {
+    let path = std::env::temp_dir().join(format!(
+        "maustudio-unknown-plugin-{}.json",
+        std::process::id()
+    ));
+    fs::write(
+        &path,
+        br#"{"version":1,"sample_rate":48000,"tracks":[],"plugins":[{"vendor":"vendor","name":"plugin","plugin_version":"1.0","uid":"uid","architecture":"future_cpu","availability":"available","latency":0,"buses":[],"descriptor_parameters":[],"parameters":[],"opaque_hex":""}]}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        Project::load(&path),
+        Err(ProjectError::InvalidDocument(_))
+    ));
+    let _ = fs::remove_file(path);
+}
+#[test]
+fn old_project_without_plugins_loads_with_empty_plugin_list() {
+    let path =
+        std::env::temp_dir().join(format!("maustudio-old-project-{}.json", std::process::id()));
+    fs::write(&path, br#"{"version":1,"sample_rate":48000,"tracks":[]}"#).unwrap();
+    let project = Project::load(&path).unwrap();
+    assert!(project.plugins.is_empty());
+    let _ = fs::remove_file(path);
+}
+
+#[test]
+fn malformed_plugin_availability_is_rejected() {
+    let path = std::env::temp_dir().join(format!(
+        "maustudio-malformed-plugin-{}.json",
+        std::process::id()
+    ));
+    fs::write(
+        &path,
+        br#"{"version":1,"sample_rate":48000,"tracks":[],"plugins":[{"vendor":"vendor","name":"plugin","plugin_version":"1.0","uid":"uid","architecture":"windows_x64","availability":"not-a-status","latency":0,"buses":[],"descriptor_parameters":[],"parameters":[],"opaque_hex":""}]}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        Project::load(&path),
+        Err(ProjectError::InvalidDocument(_))
+    ));
+    let _ = fs::remove_file(path);
+}
+
+#[test]
+fn mismatched_plugin_state_parameter_is_rejected() {
+    let path = std::env::temp_dir().join(format!(
+        "maustudio-mismatched-plugin-state-{}.json",
+        std::process::id()
+    ));
+    fs::write(
+        &path,
+        br#"{"version":1,"sample_rate":48000,"tracks":[],"plugins":[{"vendor":"vendor","name":"plugin","plugin_version":"1.0","uid":"uid","architecture":"windows_x64","availability":"unavailable:not-loaded","latency":0,"buses":[],"descriptor_parameters":[{"id":"mix","value":0.75}],"parameters":[{"id":"stale","value":0.25}],"opaque_hex":""}]}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        Project::load(&path),
+        Err(ProjectError::InvalidDocument(_))
+    ));
+    let _ = fs::remove_file(path);
 }

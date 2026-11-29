@@ -1,4 +1,8 @@
 use audio_core::PcmBuffer;
+use plugin_core::{
+    PluginArchitecture, PluginAvailability, PluginBus, PluginDescriptor, PluginIdentity,
+    PluginParameter, PluginSnapshot, PluginState,
+};
 use std::{
     fmt, fs, io,
     path::{Path, PathBuf},
@@ -194,6 +198,7 @@ pub struct Project {
     pub version: u32,
     pub sample_rate: u32,
     pub tracks: Vec<Track>,
+    pub plugins: Vec<PluginSnapshot>,
 }
 #[derive(Debug)]
 pub enum ProjectError {
@@ -276,6 +281,14 @@ impl Track {
 }
 impl Project {
     pub fn new(sample_rate: u32, tracks: Vec<Track>) -> Result<Self, ProjectError> {
+        Self::new_with_plugins(sample_rate, tracks, Vec::new())
+    }
+
+    pub fn new_with_plugins(
+        sample_rate: u32,
+        tracks: Vec<Track>,
+        plugins: Vec<PluginSnapshot>,
+    ) -> Result<Self, ProjectError> {
         if sample_rate == 0 {
             return Err(ProjectError::InvalidDocument("invalid sample rate".into()));
         }
@@ -283,6 +296,7 @@ impl Project {
             version: 1,
             sample_rate,
             tracks,
+            plugins,
         })
     }
 
@@ -292,6 +306,11 @@ impl Project {
         }
         if self.sample_rate == 0 {
             return Err(ProjectError::InvalidDocument("invalid sample rate".into()));
+        }
+        for plugin in &self.plugins {
+            plugin.validate().map_err(|error| {
+                ProjectError::InvalidDocument(format!("invalid plugin snapshot: {error}"))
+            })?;
         }
         for track in &self.tracks {
             for clip in &track.clips {
@@ -350,9 +369,77 @@ impl Project {
                 .unwrap_or_default();
             format!(r#"{{"id":"{}","source_start":{},"timeline_start":{},"length":{},"gain":{},"channel_mapping":"mono_to_mono"{}}}"#, esc(&c.id), c.source_start_frame, c.timeline_start_frame, c.frame_length, c.gain, crossfade)
         }).collect::<Vec<_>>().join(","); format!(r#"{{"id":"{}","source_reference":"{}","clips":[{}]}}"#, esc(&t.id), esc(&t.source_reference), clips) }).collect::<Vec<_>>().join(",");
+        let plugins = self
+            .plugins
+            .iter()
+            .map(|plugin| {
+                let identity = plugin.descriptor().identity();
+                let buses = plugin
+                    .descriptor()
+                    .buses()
+                    .iter()
+                    .map(|bus| {
+                        format!(
+                            r#"{{"name":"{}","inputs":{},"outputs":{}}}"#,
+                            esc(bus.name()),
+                            bus.inputs(),
+                            bus.outputs()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let descriptor_parameters = plugin
+                    .descriptor()
+                    .parameters()
+                    .iter()
+                    .map(|parameter| {
+                        format!(
+                            r#"{{"id":"{}","value":{}}}"#,
+                            esc(parameter.id()),
+                            parameter.value()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let parameters = plugin
+                    .state()
+                    .parameters()
+                    .iter()
+                    .map(|parameter| {
+                        format!(
+                            r#"{{"id":"{}","value":{}}}"#,
+                            esc(parameter.id()),
+                            parameter.value()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let opaque_hex = plugin
+                    .state()
+                    .opaque_data()
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>();
+                format!(
+                    r#"{{"vendor":"{}","name":"{}","plugin_version":"{}","uid":"{}","architecture":"{}","availability":"{}","latency":{},"buses":[{}],"descriptor_parameters":[{}],"parameters":[{}],"opaque_hex":"{}"}}"#,
+                    esc(identity.vendor()),
+                    esc(identity.name()),
+                    esc(identity.version()),
+                    esc(identity.uid()),
+                    esc(plugin.descriptor().architecture().as_str()),
+                    esc(&plugin.availability().as_tag()),
+                    plugin.descriptor().latency_frames(),
+                    buses,
+                    descriptor_parameters,
+                    parameters,
+                    opaque_hex
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
         format!(
-            r#"{{"version":{},"sample_rate":{},"tracks":[{}]}}"#,
-            self.version, self.sample_rate, tracks
+            r#"{{"version":{},"sample_rate":{},"tracks":[{}],"plugins":[{}]}}"#,
+            self.version, self.sample_rate, tracks, plugins
         )
     }
     fn from_json(s: &str) -> Result<Self, ProjectError> {
@@ -368,7 +455,11 @@ impl Project {
             .iter()
             .map(parse_track)
             .collect::<Result<Vec<_>, _>>()?;
-        Project::new(sample_rate, tracks)
+        let plugins = value
+            .optional_array("plugins")?
+            .map(|items| items.iter().map(parse_plugin).collect())
+            .transpose()?;
+        Project::new_with_plugins(sample_rate, tracks, plugins.unwrap_or_default())
     }
 }
 
@@ -1010,6 +1101,12 @@ impl Json {
             Err(ProjectError::InvalidDocument("expected array".into()))
         }
     }
+    fn optional_array(&self, k: &str) -> JResult<Option<&[Json]>> {
+        match self.object()?.iter().find(|(name, _)| name == k) {
+            Some((_, value)) => value.array_value().map(Some),
+            None => Ok(None),
+        }
+    }
     fn field(&self, k: &str) -> JResult<&Json> {
         self.object()?
             .iter()
@@ -1079,6 +1176,90 @@ fn parse_track(v: &Json) -> JResult<Track> {
         })
         .collect::<JResult<Vec<_>>>()?;
     Ok(Track::new(id, clips, source))
+}
+fn parse_plugin(v: &Json) -> JResult<PluginSnapshot> {
+    let identity = PluginIdentity::new(
+        v.string("vendor")?.to_owned(),
+        v.string("name")?.to_owned(),
+        v.string("plugin_version")?.to_owned(),
+        v.string("uid")?.to_owned(),
+    );
+    let buses = v
+        .array("buses")?
+        .iter()
+        .map(|bus| {
+            PluginBus::new(
+                bus.string("name")?.to_owned(),
+                bus.usize("inputs")?.try_into().map_err(|_| {
+                    ProjectError::InvalidDocument("invalid plugin bus inputs".into())
+                })?,
+                bus.usize("outputs")?.try_into().map_err(|_| {
+                    ProjectError::InvalidDocument("invalid plugin bus outputs".into())
+                })?,
+            )
+            .map_err(|error| ProjectError::InvalidDocument(format!("invalid plugin bus: {error}")))
+        })
+        .collect::<JResult<Vec<_>>>()?;
+    let descriptor_parameters = v
+        .array("descriptor_parameters")?
+        .iter()
+        .map(|parameter| {
+            PluginParameter::new(parameter.string("id")?.to_owned(), parameter.f32("value")?)
+                .map_err(|error| {
+                    ProjectError::InvalidDocument(format!(
+                        "invalid plugin descriptor parameter: {error}"
+                    ))
+                })
+        })
+        .collect::<JResult<Vec<_>>>()?;
+    let parameters = v
+        .array("parameters")?
+        .iter()
+        .map(|parameter| {
+            PluginParameter::new(parameter.string("id")?.to_owned(), parameter.f32("value")?)
+                .map_err(|error| {
+                    ProjectError::InvalidDocument(format!("invalid plugin parameter: {error}"))
+                })
+        })
+        .collect::<JResult<Vec<_>>>()?;
+    let descriptor = PluginDescriptor::new(
+        identity,
+        PluginArchitecture::parse(v.string("architecture")?.to_owned()),
+        buses,
+        descriptor_parameters,
+        v.usize("latency")?,
+    )
+    .map_err(|error| ProjectError::InvalidDocument(format!("invalid plugin: {error}")))?;
+    let opaque_hex = v.string("opaque_hex")?;
+    let opaque_data = decode_hex(opaque_hex)?;
+    let state = PluginState::new(opaque_data, parameters)
+        .map_err(|error| ProjectError::InvalidDocument(format!("invalid plugin state: {error}")))?;
+    Ok(PluginSnapshot::new(
+        descriptor,
+        PluginAvailability::from_tag(v.string("availability")?).map_err(|error| {
+            ProjectError::InvalidDocument(format!("invalid plugin availability: {error}"))
+        })?,
+        state,
+    )
+    .map_err(|error| ProjectError::InvalidDocument(format!("invalid plugin snapshot: {error}")))?)
+}
+
+fn decode_hex(value: &str) -> JResult<Vec<u8>> {
+    if value.len() % 2 != 0 {
+        return Err(ProjectError::InvalidDocument(
+            "invalid plugin opaque hex".into(),
+        ));
+    }
+    value
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| {
+            let text = std::str::from_utf8(pair)
+                .map_err(|_| ProjectError::InvalidDocument("invalid plugin opaque hex".into()))?;
+            u8::from_str_radix(text, 16)
+                .map_err(|_| ProjectError::InvalidDocument("invalid plugin opaque hex".into()))
+        })
+        .collect()
 }
 struct JsonParser<'a> {
     s: &'a [u8],
