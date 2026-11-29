@@ -55,14 +55,14 @@ function Get-ProcessTreeIds([int]$RootProcessId) {
   }
   return @($ids)
 }
-function Stop-CodexProcessTree([System.Diagnostics.Process]$Process,[int]$GraceMs=5000) {
+function Stop-CodexProcessTree([System.Diagnostics.Process]$Process,[ValidateRange(1,2147483647)][int]$GraceMs=5000) {
   $treeIds = @(Get-ProcessTreeIds $Process.Id)
   $result = Invoke-TaskKill $Process.Id
   if($result.ExitCode -ne 0) { throw "taskkill failed for Codex PID $($Process.Id), exit $($result.ExitCode)" }
   if(-not $Process.WaitForExit($GraceMs) -or -not $Process.HasExited) { throw "Codex process did not exit after timeout for PID $($Process.Id)" }
   $deadline = [DateTime]::UtcNow.AddMilliseconds($GraceMs)
   do {
-    $alive = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $treeIds -contains [int]$_.ProcessId })
+    $alive = @(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { $treeIds -contains [int]$_.ProcessId })
     if($alive.Count -eq 0) { break }
     Start-Sleep -Milliseconds 50
   } while([DateTime]::UtcNow -lt $deadline)

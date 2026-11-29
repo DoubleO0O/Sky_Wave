@@ -101,3 +101,25 @@ try {
   $env:PATH = $oldPath
   Remove-Item -LiteralPath $slowDir -Recurse -Force -ErrorAction SilentlyContinue
 }
+
+$treeProbeDir = Join-Path ([IO.Path]::GetTempPath()) "maustudio-codex-tree-$([guid]::NewGuid().ToString('N'))"
+New-Item -ItemType Directory -Path $treeProbeDir | Out-Null
+$treeProbe = Start-Process -FilePath 'pwsh' -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 60' -PassThru
+try {
+  function Invoke-TaskKill {
+    param([int]$ProcessId)
+    [pscustomobject]@{ ExitCode = 0; Output = @('simulated kill') }
+  }
+  function Get-CimInstance {
+    throw 'simulated CIM failure'
+  }
+  $threw = $false
+  try { Stop-CodexProcessTree -Process $treeProbe -GraceMs 50 | Out-Null } catch { $threw = $true }
+  Assert-True $threw 'CIM process-tree enumeration failure fails closed'
+  $negativeGrace = $false
+  try { Stop-CodexProcessTree -Process $treeProbe -GraceMs -1 | Out-Null } catch { $negativeGrace = $true }
+  Assert-True $negativeGrace 'negative process-tree grace period is rejected'
+} finally {
+  if(-not $treeProbe.HasExited) { & taskkill.exe /PID $treeProbe.Id /T /F | Out-Null }
+  Remove-Item -LiteralPath $treeProbeDir -Recurse -Force -ErrorAction SilentlyContinue
+}
