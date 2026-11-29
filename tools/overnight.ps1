@@ -1,7 +1,9 @@
 param(
   [int]$MaxHours = 72,
-  [int]$CodexTimeoutMinutes = 30,
-  [int]$CodexRetryCount = 2
+  [ValidateRange(1,35791)][int]$CodexTimeoutMinutes = 30,
+  [ValidateRange(0,5)][int]$CodexRetryCount = 2,
+  [string]$CodexExecutable = 'codex',
+  [switch]$LibraryOnly
 )
 $ErrorActionPreference = 'Stop'
 $Root = 'D:\Studio\Maustudio'
@@ -34,35 +36,53 @@ function Set-TaskState($State,[string]$Task,[string]$Status,[string]$Note) {
   }
   Save-State $State
 }
-function Invoke-Codex([string]$Worktree,[string]$Prompt,[string]$LogPath,[string]$Mode='write') {
+function Invoke-TaskKill([int]$ProcessId) {
+  $output = @(& taskkill.exe /PID $ProcessId /T /F 2>&1)
+  [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = $output }
+}
+function Stop-CodexProcessTree([System.Diagnostics.Process]$Process,[int]$GraceMs=5000) {
+  $result = Invoke-TaskKill $Process.Id
+  if($result.ExitCode -ne 0) { throw "taskkill failed for Codex PID $($Process.Id), exit $($result.ExitCode)" }
+  if(-not $Process.WaitForExit($GraceMs) -or -not $Process.HasExited) { throw "Codex process tree did not exit after timeout for PID $($Process.Id)" }
+  return $result
+}
+function Invoke-Codex([string]$Worktree,[string]$Prompt,[string]$LogPath,[string]$Mode='write',[ValidateRange(0,2147483647)][int]$TimeoutOverrideMs=0,[string]$CodexExecutable=$script:CodexExecutable) {
   $promptFile = Join-Path $Ops "prompt-$([guid]::NewGuid().ToString('N')).md"
-  Set-Content -LiteralPath $promptFile -Value $Prompt -Encoding UTF8
+  $promptFiles = @($promptFile)
   $args = @('exec','--cd',$Worktree,'--json','--color','never','--trust','--ephemeral','--skip-git-repo-check')
   if($Mode -eq 'write') { $args += @('--approve-for-me') }
   else { $args += @('--sandbox','read-only') }
   $args += '-'
-  $stdinFile = "$promptFile.stdin"
-  Copy-Item -LiteralPath $promptFile -Destination $stdinFile -Force
-  $runLog = "$LogPath.run-$([guid]::NewGuid().ToString('N'))"
-  $errFile = "$runLog.stderr"
-  $timeoutMs = [Math]::Max(1, $CodexTimeoutMinutes) * 60 * 1000
-  $attempts = [Math]::Max(0, $CodexRetryCount) + 1
+  $timeoutMs = if($TimeoutOverrideMs -gt 0) { $TimeoutOverrideMs } else { [int]([Math]::Min([int]::MaxValue, [long]$CodexTimeoutMinutes * 60L * 1000L)) }
+  $attempts = $CodexRetryCount + 1
+  $code = 125
   try {
+    Set-Content -LiteralPath $promptFile -Value $Prompt -Encoding UTF8
     for($attempt = 1; $attempt -le $attempts; $attempt++) {
+      $stdinFile = Join-Path $Ops "prompt-$([guid]::NewGuid().ToString('N')).md.stdin"
+      $runLog = "$LogPath.run-$([guid]::NewGuid().ToString('N'))"
+      $errFile = "$runLog.stderr"
+      $promptFiles += $stdinFile,$runLog,$errFile
+      Copy-Item -LiteralPath $promptFile -Destination $stdinFile -Force
       Write-Log "Codex start attempt=$attempt/$attempts mode=$Mode path=$Worktree"
-      $proc = Start-Process -FilePath 'codex' -ArgumentList $args -WorkingDirectory $Worktree -NoNewWindow -PassThru -RedirectStandardInput $stdinFile -RedirectStandardOutput $runLog -RedirectStandardError $errFile
+      $proc = Start-Process -FilePath $CodexExecutable -ArgumentList $args -WorkingDirectory $Worktree -NoNewWindow -PassThru -RedirectStandardInput $stdinFile -RedirectStandardOutput $runLog -RedirectStandardError $errFile
       $completed = $proc.WaitForExit($timeoutMs)
       if(-not $completed) {
         Write-Log "Codex timeout attempt=$attempt/$attempts path=$Worktree"
-        & taskkill.exe /PID $proc.Id /T /F 2>&1 | Add-Content -LiteralPath $LogPath
-        $proc.WaitForExit(5000)
+        $killResult = Stop-CodexProcessTree $proc
+        if($killResult.Output) { $killResult.Output | Add-Content -LiteralPath $LogPath }
         $code = 124
       } else {
         $code = $proc.ExitCode
       }
+      if($proc.HasExited) { $proc.Close() }
       if(Test-Path $runLog){ Get-Content -LiteralPath $runLog | Add-Content -LiteralPath $LogPath }
       if(Test-Path $errFile){ Get-Content -LiteralPath $errFile | Add-Content -LiteralPath $LogPath }
-      Remove-Item -Force $runLog,$errFile -ErrorAction SilentlyContinue
+      foreach($path in @($runLog,$errFile)) {
+        if(Test-Path -LiteralPath $path) {
+          Remove-Item -Force -LiteralPath $path -ErrorAction Stop
+        }
+      }
       if($code -eq 0) {
         Write-Log "Codex exit=$code mode=$Mode path=$Worktree"
         return 0
@@ -76,7 +96,11 @@ function Invoke-Codex([string]$Worktree,[string]$Prompt,[string]$LogPath,[string
     Write-Log "Codex exhausted retries mode=$Mode path=$Worktree"
     return $code
   } finally {
-    Remove-Item -Force $promptFile,$stdinFile,$runLog,$errFile -ErrorAction SilentlyContinue
+    foreach($path in $promptFiles | Select-Object -Unique) {
+      if(Test-Path -LiteralPath $path) {
+        Remove-Item -Force -LiteralPath $path -ErrorAction Stop
+      }
+    }
   }
 }
 function Invoke-Verify([string]$Worktree,[string]$Task) {
@@ -194,6 +218,8 @@ Implement only the smallest fixes required by the review findings. Add regressio
   Write-Log "Task completed and merged: $Task commit=$merged"
   return $true
 }
+
+if($LibraryOnly) { return }
 
 if(Test-Path $LockPath) {
   try {
