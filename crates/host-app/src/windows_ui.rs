@@ -7,10 +7,14 @@
 use std::{
     ffi::c_void,
     mem,
+    os::windows::ffi::OsStringExt,
+    path::PathBuf,
     ptr::{null, null_mut},
     sync::{Arc, Mutex},
     thread,
 };
+
+use crate::HostSession;
 
 type Hwnd = *mut c_void;
 type Hinstance = *mut c_void;
@@ -18,13 +22,19 @@ type Hcursor = *mut c_void;
 type Hicon = *mut c_void;
 type Hbrush = *mut c_void;
 type Hmenu = *mut c_void;
+type Hdc = *mut c_void;
 type Lresult = isize;
 type Wparam = usize;
 type Lparam = isize;
 
 const CLASS_NAME: &str = "MaustudioMinimalWindow";
 const WINDOW_TITLE: &str = "Maustudio - Sky Wave";
-const BUTTON_ID: usize = 1001;
+const NEW_ID: usize = 1001;
+const OPEN_ID: usize = 1002;
+const SAVE_ID: usize = 1003;
+const EXPORT_ID: usize = 1004;
+const PLAY_ID: usize = 1005;
+const TIMELINE_ID: usize = 1100;
 
 const CS_VREDRAW: u32 = 0x0001;
 const CS_HREDRAW: u32 = 0x0002;
@@ -32,7 +42,10 @@ const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
 const WS_VISIBLE: u32 = 0x1000_0000;
 const WS_CHILD: u32 = 0x4000_0000;
 const WS_TABSTOP: u32 = 0x0001_0000;
+const WS_BORDER: u32 = 0x0080_0000;
+const SS_OWNERDRAW: u32 = 0x0000_000D;
 const WM_DESTROY: u32 = 0x0002;
+const WM_DRAWITEM: u32 = 0x002B;
 const WM_COMMAND: u32 = 0x0111;
 const WM_APP: u32 = 0x8000;
 const WM_AUDIO_DONE: u32 = WM_APP + 1;
@@ -42,6 +55,14 @@ const CW_USEDEFAULT: i32 = 0x8000_0000u32 as i32;
 const SW_SHOW: i32 = 5;
 const IDC_ARROW: usize = 32512;
 const COLOR_WINDOW: usize = 5;
+const DT_SINGLELINE: u32 = 0x0000_0020;
+const DT_VCENTER: u32 = 0x0000_0004;
+const TRANSPARENT: i32 = 1;
+const OFN_HIDEREADONLY: u32 = 0x0000_0004;
+const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+const OFN_EXPLORER: u32 = 0x0008_0000;
 
 const SAMPLE_RATE: u32 = 48_000;
 const SAMPLE_FRAMES: usize = SAMPLE_RATE as usize;
@@ -51,6 +72,28 @@ const TONE_HZ: f64 = 440.0;
 struct Point {
     x: i32,
     y: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Rect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[repr(C)]
+struct DrawItemStruct {
+    control_type: u32,
+    control_id: u32,
+    item_id: u32,
+    item_action: u32,
+    item_state: u32,
+    window: Hwnd,
+    dc: Hdc,
+    rect: Rect,
+    item_data: usize,
 }
 
 #[repr(C)]
@@ -77,6 +120,33 @@ struct WindowClassW {
     background: Hbrush,
     menu_name: *const u16,
     class_name: *const u16,
+}
+
+#[repr(C)]
+struct OpenFileNameW {
+    struct_size: u32,
+    owner: Hwnd,
+    instance: Hinstance,
+    filter: *const u16,
+    custom_filter: *mut u16,
+    max_custom_filter: u32,
+    filter_index: u32,
+    file: *mut u16,
+    max_file: u32,
+    file_title: *mut u16,
+    max_file_title: u32,
+    initial_dir: *const u16,
+    title: *const u16,
+    flags: u32,
+    file_offset: u16,
+    file_extension: u16,
+    default_extension: *const u16,
+    custom_data: isize,
+    hook: Option<unsafe extern "system" fn(Hwnd, u32, Wparam, Lparam) -> u32>,
+    template_name: *const u16,
+    reserved: *mut c_void,
+    reserved_value: u32,
+    flags_ex: u32,
 }
 
 #[link(name = "user32")]
@@ -112,6 +182,28 @@ unsafe extern "system" {
     fn PostMessageW(window: Hwnd, message: u32, w_param: Wparam, l_param: Lparam) -> i32;
     fn MessageBoxW(window: Hwnd, text: *const u16, title: *const u16, kind: u32) -> i32;
     fn GetLastError() -> u32;
+    fn InvalidateRect(window: Hwnd, rect: *const Rect, erase: i32) -> i32;
+    fn DrawTextW(dc: Hdc, text: *const u16, count: i32, rect: *mut Rect, format: u32) -> i32;
+}
+
+#[link(name = "gdi32")]
+unsafe extern "system" {
+    fn FillRect(dc: Hdc, rect: *const Rect, brush: Hbrush) -> i32;
+    fn CreateSolidBrush(color: u32) -> Hbrush;
+    fn CreatePen(style: i32, width: i32, color: u32) -> *mut c_void;
+    fn SelectObject(dc: Hdc, object: *mut c_void) -> *mut c_void;
+    fn DeleteObject(object: *mut c_void) -> i32;
+    fn SetTextColor(dc: Hdc, color: u32) -> u32;
+    fn SetBkMode(dc: Hdc, mode: i32) -> i32;
+    fn MoveToEx(dc: Hdc, x: i32, y: i32, previous: *mut Point) -> i32;
+    fn LineTo(dc: Hdc, x: i32, y: i32) -> i32;
+}
+
+#[link(name = "comdlg32")]
+unsafe extern "system" {
+    fn GetOpenFileNameW(file_name: *mut OpenFileNameW) -> i32;
+    fn GetSaveFileNameW(file_name: *mut OpenFileNameW) -> i32;
+    fn CommDlgExtendedError() -> u32;
 }
 
 #[link(name = "winmm")]
@@ -126,7 +218,10 @@ const SND_MEMORY: u32 = 0x0004;
 
 #[derive(Default)]
 struct AppState {
+    session: HostSession,
     play_button: Hwnd,
+    timeline_view: Hwnd,
+    project_path_label: Hwnd,
     status_label: Hwnd,
     playback_result: Arc<Mutex<Option<Result<(), String>>>>,
     playback_running: bool,
@@ -178,8 +273,8 @@ unsafe fn run_message_loop() -> Result<(), String> {
         WS_OVERLAPPEDWINDOW | WS_VISIBLE,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
-        820,
-        420,
+        1040,
+        720,
         null_mut(),
         null_mut(),
         instance,
@@ -194,13 +289,61 @@ unsafe fn run_message_loop() -> Result<(), String> {
         window,
         instance,
         "STATIC",
-        "点击按钮，播放 1 秒、440 Hz 的示例音。",
+        "Sky Wave 工程：可新建或打开工程，查看轨道片段，并导出 WAV。",
         WS_CHILD | WS_VISIBLE,
         28,
         28,
-        740,
-        32,
+        920,
+        28,
         0,
+    )?;
+    let _new_button = create_child(
+        window,
+        instance,
+        "BUTTON",
+        "新建工程",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+        28,
+        72,
+        110,
+        40,
+        NEW_ID,
+    )?;
+    let _open_button = create_child(
+        window,
+        instance,
+        "BUTTON",
+        "打开工程",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+        148,
+        72,
+        110,
+        40,
+        OPEN_ID,
+    )?;
+    let _save_button = create_child(
+        window,
+        instance,
+        "BUTTON",
+        "保存工程",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+        268,
+        72,
+        110,
+        40,
+        SAVE_ID,
+    )?;
+    let _export_button = create_child(
+        window,
+        instance,
+        "BUTTON",
+        "导出 WAV",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+        388,
+        72,
+        130,
+        40,
+        EXPORT_ID,
     )?;
     state.play_button = create_child(
         window,
@@ -208,26 +351,63 @@ unsafe fn run_message_loop() -> Result<(), String> {
         "BUTTON",
         "播放 1 秒示例音",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+        528,
+        72,
+        190,
+        40,
+        PLAY_ID,
+    )?;
+    state.project_path_label = create_child(
+        window,
+        instance,
+        "STATIC",
+        "当前工程：未打开",
+        WS_CHILD | WS_VISIBLE,
         28,
-        78,
-        230,
-        42,
-        BUTTON_ID,
+        132,
+        950,
+        30,
+        0,
+    )?;
+    let _timeline_heading = create_child(
+        window,
+        instance,
+        "STATIC",
+        "轨道时间线（以秒显示片段位置与长度）",
+        WS_CHILD | WS_VISIBLE,
+        28,
+        174,
+        950,
+        28,
+        0,
+    )?;
+    state.timeline_view = create_child(
+        window,
+        instance,
+        "STATIC",
+        "",
+        WS_CHILD | WS_VISIBLE | WS_BORDER | SS_OWNERDRAW,
+        28,
+        206,
+        950,
+        400,
+        TIMELINE_ID,
     )?;
     state.status_label = create_child(
         window,
         instance,
         "STATIC",
-        "状态：尚未开始播放。若系统没有可用的输出设备，窗口会给出明确的设备错误。",
+        "状态：尚未打开工程。",
         WS_CHILD | WS_VISIBLE,
         28,
-        144,
-        740,
-        58,
+        624,
+        950,
+        34,
         0,
     )?;
 
     SetWindowLongPtrW(window, GWLP_USERDATA, &mut state as *mut AppState as isize);
+    refresh_project_view(&mut state);
     ShowWindow(window, SW_SHOW);
     UpdateWindow(window);
 
@@ -286,6 +466,273 @@ unsafe fn create_child(
     }
 }
 
+unsafe fn handle_command(window: Hwnd, state: &mut AppState, command_id: usize) {
+    match command_id {
+        NEW_ID => match choose_file(window, true, "新建 Maustudio 工程", "sky", "Maustudio 工程")
+        {
+            Ok(Some(path)) => match state.session.new_project(&path) {
+                Ok(()) => {
+                    refresh_project_view(state);
+                    set_status(
+                        state.status_label,
+                        &format!("工程已创建并保存：{}", path.display()),
+                    );
+                }
+                Err(message) => set_status(state.status_label, &message),
+            },
+            Ok(None) => {}
+            Err(message) => set_status(state.status_label, &message),
+        },
+        OPEN_ID => match choose_file(
+            window,
+            false,
+            "打开 Maustudio 工程",
+            "sky",
+            "Maustudio 工程",
+        ) {
+            Ok(Some(path)) => match state.session.open_project(&path) {
+                Ok(()) => {
+                    refresh_project_view(state);
+                    set_status(
+                        state.status_label,
+                        &format!("工程已打开：{}", path.display()),
+                    );
+                }
+                Err(message) => set_status(state.status_label, &message),
+            },
+            Ok(None) => {}
+            Err(message) => set_status(state.status_label, &message),
+        },
+        SAVE_ID => match state.session.save_project() {
+            Ok(()) => set_status(state.status_label, "工程已保存。"),
+            Err(message) => set_status(state.status_label, &message),
+        },
+        EXPORT_ID => match choose_file(window, true, "导出 WAV 文件", "wav", "WAV 音频") {
+            Ok(Some(path)) => match state.session.export_wav(&path) {
+                Ok(()) => set_status(
+                    state.status_label,
+                    &format!("WAV 已导出：{}", path.display()),
+                ),
+                Err(message) => set_status(state.status_label, &message),
+            },
+            Ok(None) => {}
+            Err(message) => set_status(state.status_label, &message),
+        },
+        PLAY_ID => start_playback(window, state),
+        _ => {}
+    }
+}
+
+unsafe fn choose_file(
+    owner: Hwnd,
+    save: bool,
+    title: &str,
+    extension: &str,
+    file_type: &str,
+) -> Result<Option<PathBuf>, String> {
+    let filter = double_nul_terminated(&[
+        &format!("{file_type} (*.{extension})"),
+        &format!("*.{extension}"),
+        "所有文件 (*.*)",
+        "*.*",
+    ]);
+    let title = wide(title);
+    let default_extension = wide(extension);
+    let mut file = vec![0u16; 32_768];
+    let mut dialog: OpenFileNameW = mem::zeroed();
+    dialog.struct_size = mem::size_of::<OpenFileNameW>() as u32;
+    dialog.owner = owner;
+    dialog.filter = filter.as_ptr();
+    dialog.filter_index = 1;
+    dialog.file = file.as_mut_ptr();
+    dialog.max_file = file.len() as u32;
+    dialog.title = title.as_ptr();
+    dialog.default_extension = default_extension.as_ptr();
+    dialog.flags = OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if save {
+        dialog.flags |= OFN_HIDEREADONLY;
+    } else {
+        dialog.flags |= OFN_FILEMUSTEXIST;
+    }
+
+    let accepted = if save {
+        GetSaveFileNameW(&mut dialog)
+    } else {
+        GetOpenFileNameW(&mut dialog)
+    };
+    if accepted == 0 {
+        let error = CommDlgExtendedError();
+        return if error == 0 {
+            Ok(None)
+        } else {
+            Err(format!("文件选择窗口失败（Windows 错误 0x{error:08X}）"))
+        };
+    }
+
+    let length = file
+        .iter()
+        .position(|unit| *unit == 0)
+        .ok_or_else(|| "Windows 返回的文件路径无效。".to_string())?;
+    Ok(Some(PathBuf::from(std::ffi::OsString::from_wide(
+        &file[..length],
+    ))))
+}
+
+fn double_nul_terminated(parts: &[&str]) -> Vec<u16> {
+    let mut result = Vec::new();
+    for part in parts {
+        result.extend(part.encode_utf16());
+        result.push(0);
+    }
+    result.push(0);
+    result
+}
+
+unsafe fn refresh_project_view(state: &mut AppState) {
+    let path = state
+        .session
+        .project_path()
+        .map(|path| format!("当前工程：{}", path.display()))
+        .unwrap_or_else(|| "当前工程：未打开".to_string());
+    SetWindowTextW(state.project_path_label, wide(&path).as_ptr());
+    InvalidateRect(state.timeline_view, null(), 1);
+}
+
+unsafe fn draw_timeline(project: Option<&project_core::Project>, item: &mut DrawItemStruct) {
+    let dc = item.dc;
+    let bounds = item.rect;
+    let white = (COLOR_WINDOW + 1) as Hbrush;
+    FillRect(dc, &bounds, white);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, color_ref(44, 52, 64));
+
+    let Some(project) = project else {
+        draw_text(
+            dc,
+            "打开或新建工程后，轨道片段会显示在这里。",
+            Rect {
+                left: 20,
+                top: 18,
+                right: bounds.right - 20,
+                bottom: 52,
+            },
+        );
+        return;
+    };
+
+    let label_width = 150;
+    let header_height = 34;
+    let row_height = 48;
+    let plot_width = (bounds.right - bounds.left - label_width - 18).max(1);
+    let end_frame = project
+        .tracks
+        .iter()
+        .flat_map(|track| &track.clips)
+        .map(|clip| clip.timeline_start_frame.saturating_add(clip.frame_length))
+        .max()
+        .unwrap_or(0);
+    let total_seconds = end_frame as f64 / project.sample_rate as f64;
+    let visible_seconds = total_seconds.ceil().max(5.0);
+    let pixels_per_second = plot_width as f64 / visible_seconds;
+    let grid_pen = CreatePen(0, 1, color_ref(225, 230, 236));
+    let old_pen = SelectObject(dc, grid_pen);
+
+    draw_text(
+        dc,
+        "轨道",
+        Rect {
+            left: 12,
+            top: 6,
+            right: label_width - 12,
+            bottom: header_height,
+        },
+    );
+    let tick_step_seconds = (visible_seconds / 10.0).ceil().max(1.0) as usize;
+    let tick_count = (visible_seconds / tick_step_seconds as f64).ceil() as usize;
+    for tick in 0..=tick_count {
+        let second = tick * tick_step_seconds;
+        let x = label_width + (second as f64 * pixels_per_second) as i32;
+        if x >= bounds.right - 8 {
+            break;
+        }
+        MoveToEx(dc, x, header_height, null_mut());
+        LineTo(dc, x, bounds.bottom - 4);
+        draw_text(
+            dc,
+            &format!("{second}s"),
+            Rect {
+                left: x + 4,
+                top: 4,
+                right: (x + 52).min(bounds.right - 4),
+                bottom: header_height,
+            },
+        );
+    }
+
+    let clip_brush = CreateSolidBrush(color_ref(69, 139, 222));
+    for (track_index, track) in project.tracks.iter().enumerate() {
+        let row_top = header_height + track_index as i32 * row_height;
+        if row_top + row_height > bounds.bottom {
+            break;
+        }
+        MoveToEx(dc, 8, row_top + row_height, null_mut());
+        LineTo(dc, bounds.right - 8, row_top + row_height);
+        draw_text(
+            dc,
+            &track.id,
+            Rect {
+                left: 12,
+                top: row_top + 6,
+                right: label_width - 12,
+                bottom: row_top + row_height - 6,
+            },
+        );
+
+        for clip in &track.clips {
+            let start_seconds = clip.timeline_start_frame as f64 / project.sample_rate as f64;
+            let end_seconds = start_seconds + clip.frame_length as f64 / project.sample_rate as f64;
+            if start_seconds >= visible_seconds || end_seconds <= 0.0 {
+                continue;
+            }
+            let left = label_width + (start_seconds.max(0.0) * pixels_per_second) as i32;
+            let right = label_width + (end_seconds.min(visible_seconds) * pixels_per_second) as i32;
+            if right - left < 3 {
+                continue;
+            }
+            let mut clip_rect = Rect {
+                left: left + 1,
+                top: row_top + 9,
+                right: right - 1,
+                bottom: row_top + row_height - 8,
+            };
+            FillRect(dc, &clip_rect, clip_brush);
+            SetTextColor(dc, color_ref(255, 255, 255));
+            clip_rect.left += 6;
+            draw_text(dc, &clip.id, clip_rect);
+            SetTextColor(dc, color_ref(44, 52, 64));
+        }
+    }
+
+    SelectObject(dc, old_pen);
+    DeleteObject(grid_pen);
+    DeleteObject(clip_brush);
+}
+
+unsafe fn draw_text(dc: Hdc, text: &str, mut bounds: Rect) {
+    let text = wide(text);
+    DrawTextW(
+        dc,
+        text.as_ptr(),
+        -1,
+        &mut bounds,
+        DT_SINGLELINE | DT_VCENTER,
+    );
+}
+
+fn color_ref(red: u8, green: u8, blue: u8) -> u32 {
+    u32::from(red) | (u32::from(green) << 8) | (u32::from(blue) << 16)
+}
+
 unsafe extern "system" fn window_proc(
     window: Hwnd,
     message: u32,
@@ -293,10 +740,20 @@ unsafe extern "system" fn window_proc(
     l_param: Lparam,
 ) -> Lresult {
     match message {
-        WM_COMMAND if (w_param & 0xffff) == BUTTON_ID && (w_param >> 16) == BN_CLICKED => {
+        WM_DRAWITEM if (w_param & 0xffff) == TIMELINE_ID => {
             let state_ptr = GetWindowLongPtrW(window, GWLP_USERDATA) as *mut AppState;
             if !state_ptr.is_null() {
-                start_playback(window, &mut *state_ptr);
+                let draw_item = l_param as *mut DrawItemStruct;
+                if !draw_item.is_null() {
+                    draw_timeline((*state_ptr).session.project(), &mut *draw_item);
+                }
+            }
+            1
+        }
+        WM_COMMAND if (w_param >> 16) == BN_CLICKED => {
+            let state_ptr = GetWindowLongPtrW(window, GWLP_USERDATA) as *mut AppState;
+            if !state_ptr.is_null() {
+                handle_command(window, &mut *state_ptr, w_param & 0xffff);
             }
             0
         }
@@ -433,7 +890,23 @@ fn show_startup_error(message: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{one_second_example_wav, output_device_error, SAMPLE_FRAMES, SAMPLE_RATE};
+    use super::{
+        double_nul_terminated, one_second_example_wav, output_device_error, DrawItemStruct,
+        OpenFileNameW, SAMPLE_FRAMES, SAMPLE_RATE,
+    };
+
+    #[test]
+    fn raw_win32_dialog_and_draw_item_layouts_match_windows_x64() {
+        assert_eq!(std::mem::size_of::<OpenFileNameW>(), 152);
+        assert_eq!(std::mem::size_of::<DrawItemStruct>(), 64);
+    }
+
+    #[test]
+    fn file_filter_has_the_required_double_null_terminator() {
+        let filter = double_nul_terminated(&["工程", "*.sky"]);
+
+        assert_eq!(&filter[filter.len() - 2..], &[0, 0]);
+    }
 
     #[test]
     fn example_sound_is_one_second_of_mono_pcm_at_48khz() {
