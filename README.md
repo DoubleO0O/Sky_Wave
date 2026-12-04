@@ -31,3 +31,5 @@ Windows 窗口可新建或打开工程、保存并重开、查看轨道与片段
 ## Windows 构建检查
 
 `.github/workflows/windows.yml` 在 Windows x64 runner 上运行格式检查、工作区测试和构建。Rust 版本固定在 `rust-toolchain.toml`，Cargo 步骤使用锁文件和离线模式。该检查可以验证 Windows 编译与自动化测试，但不能代替真实音频设备和交互界面的人工验收。
+
+Windows 工作流还会附加一个 7 天后过期的 `host-app.exe` 构建产物，供本机检查窗口和音频设备行为。
