@@ -15,6 +15,8 @@ use std::{
 };
 
 use crate::HostSession;
+use audio_core::{ChannelMap, MixerGraph, NodeRef};
+use midi_core::{Phrase, Tick};
 
 type Hwnd = *mut c_void;
 type Hinstance = *mut c_void;
@@ -35,6 +37,14 @@ const SAVE_ID: usize = 1003;
 const EXPORT_ID: usize = 1004;
 const PLAY_ID: usize = 1005;
 const TIMELINE_ID: usize = 1100;
+const VIEW_TIMELINE_ID: usize = 1006;
+const VIEW_PIANO_ID: usize = 1007;
+const VIEW_MIXER_ID: usize = 1008;
+const VIEW_PLUGIN_ID: usize = 1009;
+const ADD_PIANO_NOTE_ID: usize = 1010;
+const MIXER_GAIN_DOWN_ID: usize = 1011;
+const MIXER_GAIN_UP_ID: usize = 1012;
+const MIXER_MUTE_ID: usize = 1013;
 
 const CS_VREDRAW: u32 = 0x0001;
 const CS_HREDRAW: u32 = 0x0002;
@@ -53,6 +63,7 @@ const BN_CLICKED: usize = 0;
 const GWLP_USERDATA: i32 = -21;
 const CW_USEDEFAULT: i32 = 0x8000_0000u32 as i32;
 const SW_SHOW: i32 = 5;
+const SW_HIDE: i32 = 0;
 const IDC_ARROW: usize = 32512;
 const COLOR_WINDOW: usize = 5;
 const DT_SINGLELINE: u32 = 0x0000_0020;
@@ -67,6 +78,9 @@ const OFN_EXPLORER: u32 = 0x0008_0000;
 const SAMPLE_RATE: u32 = 48_000;
 const SAMPLE_FRAMES: usize = SAMPLE_RATE as usize;
 const TONE_HZ: f64 = 440.0;
+const MIDI_PPQN: u64 = 480;
+const MIDI_PREVIEW_TICKS: u64 = MIDI_PPQN * 4 * 4;
+const MIDI_PREVIEW_STEPS: u64 = MIDI_PREVIEW_TICKS / (MIDI_PPQN / 4);
 
 #[repr(C)]
 struct Point {
@@ -219,12 +233,33 @@ const SND_MEMORY: u32 = 0x0004;
 #[derive(Default)]
 struct AppState {
     session: HostSession,
+    view: ViewMode,
     play_button: Hwnd,
     timeline_view: Hwnd,
+    view_heading: Hwnd,
     project_path_label: Hwnd,
     status_label: Hwnd,
+    piano_add_button: Hwnd,
+    mixer_gain_down_button: Hwnd,
+    mixer_gain_up_button: Hwnd,
+    mixer_mute_button: Hwnd,
+    piano_phrase: Phrase,
+    next_piano_tick: u64,
+    next_piano_pitch: u8,
+    mixer_graph: Option<MixerGraph>,
+    mixer_channels: Vec<(NodeRef, String)>,
+    mixer_master: Option<NodeRef>,
     playback_result: Arc<Mutex<Option<Result<(), String>>>>,
     playback_running: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum ViewMode {
+    #[default]
+    Timeline,
+    PianoRoll,
+    Mixer,
+    Plugins,
 }
 
 pub fn run() -> Result<(), String> {
@@ -357,6 +392,54 @@ unsafe fn run_message_loop() -> Result<(), String> {
         40,
         PLAY_ID,
     )?;
+    let _timeline_tab = create_child(
+        window,
+        instance,
+        "BUTTON",
+        "时间线",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+        730,
+        72,
+        70,
+        40,
+        VIEW_TIMELINE_ID,
+    )?;
+    let _piano_tab = create_child(
+        window,
+        instance,
+        "BUTTON",
+        "钢琴卷帘",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+        806,
+        72,
+        80,
+        40,
+        VIEW_PIANO_ID,
+    )?;
+    let _mixer_tab = create_child(
+        window,
+        instance,
+        "BUTTON",
+        "调音台",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+        892,
+        72,
+        70,
+        40,
+        VIEW_MIXER_ID,
+    )?;
+    let _plugins_tab = create_child(
+        window,
+        instance,
+        "BUTTON",
+        "插件",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+        968,
+        72,
+        60,
+        40,
+        VIEW_PLUGIN_ID,
+    )?;
     state.project_path_label = create_child(
         window,
         instance,
@@ -369,14 +452,62 @@ unsafe fn run_message_loop() -> Result<(), String> {
         30,
         0,
     )?;
-    let _timeline_heading = create_child(
+    state.piano_add_button = create_child(
+        window,
+        instance,
+        "BUTTON",
+        "添加 MIDI 音符",
+        WS_CHILD | WS_TABSTOP,
+        28,
+        174,
+        140,
+        40,
+        ADD_PIANO_NOTE_ID,
+    )?;
+    state.mixer_gain_down_button = create_child(
+        window,
+        instance,
+        "BUTTON",
+        "主控 -1 dB",
+        WS_CHILD | WS_TABSTOP,
+        28,
+        174,
+        112,
+        40,
+        MIXER_GAIN_DOWN_ID,
+    )?;
+    state.mixer_gain_up_button = create_child(
+        window,
+        instance,
+        "BUTTON",
+        "主控 +1 dB",
+        WS_CHILD | WS_TABSTOP,
+        148,
+        174,
+        112,
+        40,
+        MIXER_GAIN_UP_ID,
+    )?;
+    state.mixer_mute_button = create_child(
+        window,
+        instance,
+        "BUTTON",
+        "切换主控静音",
+        WS_CHILD | WS_TABSTOP,
+        268,
+        174,
+        140,
+        40,
+        MIXER_MUTE_ID,
+    )?;
+    state.view_heading = create_child(
         window,
         instance,
         "STATIC",
-        "轨道时间线（以秒显示片段位置与长度）",
+        "轨道时间线",
         WS_CHILD | WS_VISIBLE,
         28,
-        174,
+        224,
         950,
         28,
         0,
@@ -388,9 +519,9 @@ unsafe fn run_message_loop() -> Result<(), String> {
         "",
         WS_CHILD | WS_VISIBLE | WS_BORDER | SS_OWNERDRAW,
         28,
-        206,
+        256,
         950,
-        400,
+        350,
         TIMELINE_ID,
     )?;
     state.status_label = create_child(
@@ -468,6 +599,14 @@ unsafe fn create_child(
 
 unsafe fn handle_command(window: Hwnd, state: &mut AppState, command_id: usize) {
     match command_id {
+        VIEW_TIMELINE_ID => select_view(state, ViewMode::Timeline),
+        VIEW_PIANO_ID => select_view(state, ViewMode::PianoRoll),
+        VIEW_MIXER_ID => select_view(state, ViewMode::Mixer),
+        VIEW_PLUGIN_ID => select_view(state, ViewMode::Plugins),
+        ADD_PIANO_NOTE_ID => add_piano_preview_note(state),
+        MIXER_GAIN_DOWN_ID => adjust_master_gain(state, -1.0),
+        MIXER_GAIN_UP_ID => adjust_master_gain(state, 1.0),
+        MIXER_MUTE_ID => toggle_master_mute(state),
         NEW_ID => match choose_file(window, true, "新建 Maustudio 工程", "sky", "Maustudio 工程")
         {
             Ok(Some(path)) => match state.session.new_project(&path) {
@@ -520,6 +659,175 @@ unsafe fn handle_command(window: Hwnd, state: &mut AppState, command_id: usize) 
         },
         PLAY_ID => start_playback(window, state),
         _ => {}
+    }
+}
+
+unsafe fn select_view(state: &mut AppState, view: ViewMode) {
+    state.view = view;
+    let (heading, status) = match view {
+        ViewMode::Timeline => ("轨道时间线", "时间线显示当前工程的轨道和音频片段。"),
+        ViewMode::PianoRoll => (
+            "钢琴卷帘（MIDI 预览）",
+            "钢琴卷帘中的 MIDI 音符仅保存在内存；当前工程格式尚未保存 MIDI 音符。",
+        ),
+        ViewMode::Mixer => (
+            "调音台（混音图预览）",
+            "主控调整连接到 audio-core 混音图，但尚未作用于播放、WAV 导出或工程保存。",
+        ),
+        ViewMode::Plugins => (
+            "插件状态",
+            "这里只查看工程保存的插件快照；VST3 扫描、实例化、界面和音频处理尚未实现。",
+        ),
+    };
+    SetWindowTextW(state.view_heading, wide(heading).as_ptr());
+    set_status(state.status_label, status);
+    ShowWindow(
+        state.piano_add_button,
+        if view == ViewMode::PianoRoll {
+            SW_SHOW
+        } else {
+            SW_HIDE
+        },
+    );
+    for button in [
+        state.mixer_gain_down_button,
+        state.mixer_gain_up_button,
+        state.mixer_mute_button,
+    ] {
+        ShowWindow(
+            button,
+            if view == ViewMode::Mixer {
+                SW_SHOW
+            } else {
+                SW_HIDE
+            },
+        );
+    }
+    InvalidateRect(state.timeline_view, null(), 1);
+}
+
+unsafe fn add_piano_preview_note(state: &mut AppState) {
+    if state.next_piano_tick >= MIDI_PREVIEW_TICKS {
+        set_status(
+            state.status_label,
+            "四小节 MIDI 预览已放满；这些音符还没有写入工程文件。",
+        );
+        return;
+    }
+    let pitch = state.next_piano_pitch;
+    match state.piano_phrase.insert_note(
+        Tick(state.next_piano_tick),
+        Tick(MIDI_PPQN / 4),
+        pitch,
+        100,
+        0,
+    ) {
+        Ok(_) => {
+            state.next_piano_tick += MIDI_PPQN / 4;
+            state.next_piano_pitch = if pitch >= 83 { 60 } else { pitch + 1 };
+            let note_count = state.piano_phrase.notes().len();
+            set_status(
+                state.status_label,
+                &format!("已加入预览音符（MIDI {pitch}）；当前共 {note_count} 个，尚未写入工程。"),
+            );
+            InvalidateRect(state.timeline_view, null(), 1);
+        }
+        Err(error) => set_status(
+            state.status_label,
+            &format!("无法添加 MIDI 预览音符：{error}"),
+        ),
+    }
+}
+
+unsafe fn adjust_master_gain(state: &mut AppState, delta_db: f32) {
+    let (Some(graph), Some(master)) = (state.mixer_graph.as_mut(), state.mixer_master) else {
+        set_status(state.status_label, "请先打开或新建工程，再调整混音图。");
+        return;
+    };
+    let current = match graph.node(master) {
+        Ok(node) => node.strip().gain_db(),
+        Err(error) => {
+            set_status(state.status_label, &format!("无法读取主控增益：{error}"));
+            return;
+        }
+    };
+    let next = (current + delta_db).clamp(-60.0, 12.0);
+    match graph.set_gain_db(master, next) {
+        Ok(()) => {
+            set_status(
+                state.status_label,
+                &format!("主控增益：{next:.1} dB（仅内存混音图，尚未接入播放或导出）。"),
+            );
+            InvalidateRect(state.timeline_view, null(), 1);
+        }
+        Err(error) => set_status(state.status_label, &format!("无法调整主控增益：{error}")),
+    }
+}
+
+unsafe fn toggle_master_mute(state: &mut AppState) {
+    let (Some(graph), Some(master)) = (state.mixer_graph.as_mut(), state.mixer_master) else {
+        set_status(state.status_label, "请先打开或新建工程，再调整混音图。");
+        return;
+    };
+    let muted = match graph.node(master) {
+        Ok(node) => node.strip().mute(),
+        Err(error) => {
+            set_status(
+                state.status_label,
+                &format!("无法读取主控静音状态：{error}"),
+            );
+            return;
+        }
+    };
+    match graph.set_mute(master, !muted) {
+        Ok(()) => {
+            set_status(
+                state.status_label,
+                if muted {
+                    "主控已取消静音（仅内存混音图，尚未接入播放或导出）。"
+                } else {
+                    "主控已静音（仅内存混音图，尚未接入播放或导出）。"
+                },
+            );
+            InvalidateRect(state.timeline_view, null(), 1);
+        }
+        Err(error) => set_status(state.status_label, &format!("无法切换主控静音：{error}")),
+    }
+}
+
+fn build_mixer_graph(
+    project: &project_core::Project,
+) -> Result<(MixerGraph, Vec<(NodeRef, String)>, NodeRef), String> {
+    let mut graph = MixerGraph::new(project.sample_rate, 2)
+        .map_err(|error| format!("无法创建混音图：{error}"))?;
+    let master = NodeRef::Master(graph.master());
+    let mut channels = vec![(master, "主控".to_string())];
+    for track in &project.tracks {
+        let id = graph
+            .add_track(track.id.clone(), 1)
+            .map_err(|error| format!("无法为轨道“{}”创建混音条：{error}", track.id))?;
+        graph
+            .connect(id, graph.master(), ChannelMap::mono_to_stereo())
+            .map_err(|error| format!("无法连接轨道“{}”到主控：{error}", track.id))?;
+        channels.push((NodeRef::Track(id), track.id.clone()));
+    }
+    Ok((graph, channels, master))
+}
+
+unsafe fn rebuild_mixer_graph(state: &mut AppState) {
+    state.mixer_graph = None;
+    state.mixer_channels.clear();
+    state.mixer_master = None;
+    let Some(project) = state.session.project() else {
+        return;
+    };
+    match build_mixer_graph(project) {
+        Ok((graph, channels, master)) => {
+            state.mixer_graph = Some(graph);
+            state.mixer_channels = channels;
+            state.mixer_master = Some(master);
+        }
+        Err(message) => set_status(state.status_label, &message),
     }
 }
 
@@ -595,7 +903,313 @@ unsafe fn refresh_project_view(state: &mut AppState) {
         .map(|path| format!("当前工程：{}", path.display()))
         .unwrap_or_else(|| "当前工程：未打开".to_string());
     SetWindowTextW(state.project_path_label, wide(&path).as_ptr());
+    state.piano_phrase = Phrase::default();
+    state.next_piano_tick = 0;
+    state.next_piano_pitch = 60;
+    rebuild_mixer_graph(state);
+    select_view(state, state.view);
     InvalidateRect(state.timeline_view, null(), 1);
+}
+
+unsafe fn draw_active_view(state: &AppState, item: &mut DrawItemStruct) {
+    match state.view {
+        ViewMode::Timeline => draw_timeline(state.session.project(), item),
+        ViewMode::PianoRoll => draw_piano_roll(&state.piano_phrase, item),
+        ViewMode::Mixer => draw_mixer(state.mixer_graph.as_ref(), &state.mixer_channels, item),
+        ViewMode::Plugins => draw_plugins(state.session.project(), item),
+    }
+}
+
+unsafe fn draw_piano_roll(phrase: &Phrase, item: &mut DrawItemStruct) {
+    let dc = item.dc;
+    let bounds = item.rect;
+    FillRect(dc, &bounds, (COLOR_WINDOW + 1) as Hbrush);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, color_ref(44, 52, 64));
+
+    let key_width = 76;
+    let header_height = 28;
+    let pitch_rows = 36i32;
+    let key_height = 8i32;
+    let plot_left = key_width;
+    let plot_width = (bounds.right - plot_left - 8).max(1);
+    let step_ticks = MIDI_PPQN / 4;
+    let step_width = plot_width as f64 / MIDI_PREVIEW_STEPS as f64;
+    let white_brush = CreateSolidBrush(color_ref(250, 251, 253));
+    let black_brush = CreateSolidBrush(color_ref(237, 240, 244));
+    let note_brush = CreateSolidBrush(color_ref(69, 139, 222));
+    let minor_pen = CreatePen(0, 1, color_ref(228, 232, 238));
+    let major_pen = CreatePen(0, 1, color_ref(185, 194, 207));
+    let old_pen = SelectObject(dc, minor_pen);
+    let black_pitch_classes = [1u8, 3, 6, 8, 10];
+
+    for row in 0..pitch_rows {
+        let pitch = 83 - row as u8;
+        let top = header_height + row * key_height;
+        let row_rect = Rect {
+            left: 0,
+            top,
+            right: bounds.right - 4,
+            bottom: top + key_height,
+        };
+        let brush = if black_pitch_classes.contains(&(pitch % 12)) {
+            black_brush
+        } else {
+            white_brush
+        };
+        FillRect(dc, &row_rect, brush);
+        MoveToEx(dc, 0, top + key_height, null_mut());
+        LineTo(dc, bounds.right - 4, top + key_height);
+        if pitch % 12 == 0 {
+            draw_text(
+                dc,
+                &midi_note_name(pitch),
+                Rect {
+                    left: 8,
+                    top,
+                    right: key_width - 8,
+                    bottom: top + key_height + 2,
+                },
+            );
+        }
+    }
+
+    for step in 0..=MIDI_PREVIEW_STEPS {
+        let x = plot_left + (step as f64 * step_width) as i32;
+        SelectObject(dc, if step % 16 == 0 { major_pen } else { minor_pen });
+        MoveToEx(dc, x, header_height, null_mut());
+        LineTo(dc, x, header_height + pitch_rows * key_height);
+        if step % 16 == 0 && step < MIDI_PREVIEW_STEPS {
+            draw_text(
+                dc,
+                &format!("{}", step / 16 + 1),
+                Rect {
+                    left: x + 4,
+                    top: 2,
+                    right: (x + 32).min(bounds.right - 4),
+                    bottom: header_height - 2,
+                },
+            );
+        }
+    }
+
+    SetTextColor(dc, color_ref(255, 255, 255));
+    for note in phrase.notes() {
+        if note.pitch < 48 || note.pitch > 83 || note.start.get() >= MIDI_PREVIEW_TICKS {
+            continue;
+        }
+        let start =
+            (note.start.get() as f64 / MIDI_PREVIEW_TICKS as f64 * plot_width as f64) as i32;
+        let end_tick = note.start.get().saturating_add(note.duration.get());
+        let end = (end_tick.min(MIDI_PREVIEW_TICKS) as f64 / MIDI_PREVIEW_TICKS as f64
+            * plot_width as f64) as i32;
+        let top = header_height + (83 - note.pitch) as i32 * key_height + 1;
+        let note_rect = Rect {
+            left: plot_left + start + 1,
+            top,
+            right: (plot_left + end - 1).max(plot_left + start + 5),
+            bottom: top + key_height - 1,
+        };
+        FillRect(dc, &note_rect, note_brush);
+    }
+
+    SelectObject(dc, old_pen);
+    DeleteObject(minor_pen);
+    DeleteObject(major_pen);
+    DeleteObject(white_brush);
+    DeleteObject(black_brush);
+    DeleteObject(note_brush);
+    let _ = step_ticks;
+}
+
+unsafe fn draw_mixer(
+    graph: Option<&MixerGraph>,
+    channels: &[(NodeRef, String)],
+    item: &mut DrawItemStruct,
+) {
+    let dc = item.dc;
+    let bounds = item.rect;
+    FillRect(dc, &bounds, (COLOR_WINDOW + 1) as Hbrush);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, color_ref(44, 52, 64));
+    let Some(graph) = graph else {
+        draw_text(
+            dc,
+            "打开或新建工程后，这里会生成主控和轨道混音条。",
+            Rect {
+                left: 20,
+                top: 18,
+                right: bounds.right - 20,
+                bottom: 48,
+            },
+        );
+        return;
+    };
+
+    let name_width = 150;
+    let bar_left = name_width + 18;
+    let bar_width = (bounds.right - bar_left - 150).max(1);
+    let row_height = 58;
+    let bar_brush = CreateSolidBrush(color_ref(72, 164, 131));
+    let background_brush = CreateSolidBrush(color_ref(234, 239, 243));
+    for (index, (node_ref, name)) in channels.iter().enumerate() {
+        let Ok(node) = graph.node(*node_ref) else {
+            continue;
+        };
+        let strip = node.strip();
+        let top = 14 + index as i32 * row_height;
+        if top + row_height > bounds.bottom {
+            break;
+        }
+        draw_text(
+            dc,
+            name,
+            Rect {
+                left: 12,
+                top: top + 4,
+                right: name_width,
+                bottom: top + 30,
+            },
+        );
+        let background = Rect {
+            left: bar_left,
+            top: top + 9,
+            right: bar_left + bar_width,
+            bottom: top + 27,
+        };
+        FillRect(dc, &background, background_brush);
+        let normalized = ((strip.gain_db() + 60.0) / 72.0).clamp(0.0, 1.0);
+        let fill_width = (normalized * bar_width as f32) as i32;
+        if fill_width > 0 {
+            let fill = Rect {
+                right: bar_left + fill_width,
+                ..background
+            };
+            FillRect(dc, &fill, bar_brush);
+        }
+        let state = if strip.mute() { "靜音" } else { "正常" };
+        draw_text(
+            dc,
+            &format!("{:.1} dB  |  {state}", strip.gain_db()),
+            Rect {
+                left: bar_left,
+                top: top + 30,
+                right: bounds.right - 12,
+                bottom: top + row_height - 4,
+            },
+        );
+    }
+    DeleteObject(bar_brush);
+    DeleteObject(background_brush);
+}
+
+unsafe fn draw_plugins(project: Option<&project_core::Project>, item: &mut DrawItemStruct) {
+    let dc = item.dc;
+    let bounds = item.rect;
+    FillRect(dc, &bounds, (COLOR_WINDOW + 1) as Hbrush);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, color_ref(44, 52, 64));
+    let Some(project) = project else {
+        draw_text(
+            dc,
+            "打开或新建工程后，这里会显示工程中保存的插件快照。",
+            Rect {
+                left: 20,
+                top: 18,
+                right: bounds.right - 20,
+                bottom: 48,
+            },
+        );
+        return;
+    };
+    if project.plugins.is_empty() {
+        draw_text(
+            dc,
+            "当前工程没有已保存的插件实例。",
+            Rect {
+                left: 20,
+                top: 18,
+                right: bounds.right - 20,
+                bottom: 48,
+            },
+        );
+        draw_text(
+            dc,
+            "VST3 扫描、实例化、编辑器窗口和音频处理尚未实现。",
+            Rect {
+                left: 20,
+                top: 54,
+                right: bounds.right - 20,
+                bottom: 84,
+            },
+        );
+        return;
+    }
+
+    let mut top = 12;
+    for plugin in &project.plugins {
+        let identity = plugin.descriptor().identity();
+        draw_text(
+            dc,
+            &format!(
+                "{} — {} {}",
+                identity.name(),
+                identity.vendor(),
+                identity.version()
+            ),
+            Rect {
+                left: 18,
+                top,
+                right: bounds.right - 16,
+                bottom: top + 24,
+            },
+        );
+        top += 24;
+        draw_text(
+            dc,
+            &format!(
+                "架构：{}    状态：{}    延迟：{} 帧",
+                plugin.descriptor().architecture().as_str(),
+                plugin.availability().as_tag(),
+                plugin.descriptor().latency_frames()
+            ),
+            Rect {
+                left: 30,
+                top,
+                right: bounds.right - 16,
+                bottom: top + 22,
+            },
+        );
+        top += 24;
+        for parameter in plugin.state().parameters().iter().take(6) {
+            draw_text(
+                dc,
+                &format!("{}：{:.3}", parameter.id(), parameter.value()),
+                Rect {
+                    left: 44,
+                    top,
+                    right: bounds.right - 16,
+                    bottom: top + 20,
+                },
+            );
+            top += 20;
+        }
+        top += 12;
+        if top + 24 >= bounds.bottom {
+            break;
+        }
+    }
+}
+
+fn midi_note_name(pitch: u8) -> String {
+    const NAMES: [&str; 12] = [
+        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+    ];
+    format!(
+        "{}{}",
+        NAMES[(pitch % 12) as usize],
+        i16::from(pitch / 12) - 1
+    )
 }
 
 unsafe fn draw_timeline(project: Option<&project_core::Project>, item: &mut DrawItemStruct) {
@@ -745,7 +1359,7 @@ unsafe extern "system" fn window_proc(
             if !state_ptr.is_null() {
                 let draw_item = l_param as *mut DrawItemStruct;
                 if !draw_item.is_null() {
-                    draw_timeline((*state_ptr).session.project(), &mut *draw_item);
+                    draw_active_view(&*state_ptr, &mut *draw_item);
                 }
             }
             1

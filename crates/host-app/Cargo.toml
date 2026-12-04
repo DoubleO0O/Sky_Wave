@@ -8,3 +8,6 @@ path = "src/lib.rs"
 [dependencies]
 audio-core = { path = "../audio-core" }
 project-core = { path = "../project-core" }
+
+[target.'cfg(windows)'.dependencies]
+midi-core = { path = "../midi-core" }

@@ -11,6 +11,7 @@ name = "host-app"
 version = "0.1.0"
 dependencies = [
  "audio-core",
+ "midi-core",
  "project-core",
 ]
 
