@@ -6,7 +6,7 @@
   "executor": "Codex CLI",
   "root": "D:\\Studio\\Maustudio",
   "started_at": "2026-11-28T08:49:48.3117868+08:00",
-  "updated_at": "2026-11-29T09:39:10+08:00",
+  "updated_at": "2026-12-04T00:18:32+08:00",
   "current_task": "m6-desktop-ui",
   "completed_tasks": [
     "bootstrap",
@@ -17,10 +17,12 @@
     "m4-mixing",
     "m5-vst3-boundary"
   ],
-  "blocked_tasks": [],
-  "last_commit": "26eef89",
-  "last_verification": "M5 independent review PASS; cargo fmt --all -- --check, cargo test --workspace --offline, cargo build --workspace --offline, git diff --check passed",
-  "next_action": "implement:m6-desktop-ui",
+  "blocked_tasks": [
+    "m6-native-windows-ui"
+  ],
+  "last_commit": "ae7eca8",
+  "last_verification": "M6 CLI fallback PASS; cargo fmt --all -- --check PASS; cargo test --workspace --offline PASS; cargo build --workspace --offline PASS; cargo check --workspace --target x86_64-pc-windows-msvc --offline PASS; git diff --check PASS",
+  "next_action": "resolve:m6-native-windows-ui: build and exercise the native shell with a Windows SDK, supported GUI binding, and Windows desktop session",
   "formal_candidate": false,
   "decision_requests": []
 }
