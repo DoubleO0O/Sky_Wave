@@ -6,8 +6,8 @@
   "executor": "Codex CLI",
   "root": "D:\\Studio\\Maustudio",
   "started_at": "2026-11-28T08:49:48.3117868+08:00",
-  "updated_at": "2026-11-29T09:39:10+08:00",
-  "current_task": "m6-desktop-ui",
+  "updated_at": "2026-12-04T18:36:00+08:00",
+  "current_task": "m6-desktop-runtime-verification",
   "completed_tasks": [
     "bootstrap",
     "m0-audio-project",
@@ -17,10 +17,12 @@
     "m4-mixing",
     "m5-vst3-boundary"
   ],
-  "blocked_tasks": [],
-  "last_commit": "26eef89",
-  "last_verification": "M5 independent review PASS; cargo fmt --all -- --check, cargo test --workspace --offline, cargo build --workspace --offline, git diff --check passed",
-  "next_action": "implement:m6-desktop-ui",
+  "blocked_tasks": [
+    "m6-native-windows-runtime-verification"
+  ],
+  "last_commit": "37f290462ee33a06725d5001f108f61277391d00",
+  "last_verification": "Windows hosted workflow 47317193910 PASS: formatting, workspace tests, Windows build, release host-app.exe build, and artifact upload. Local format, workspace tests, build, Windows x64 all-target check, and git diff --check PASS. First-pass Piano Roll, Mixer, and Plugin pages are included; interactive UI and physical audio behavior remain unverified.",
+  "next_action": "manual: download the 7-day Windows x64 artifact; verify create/open/save/reopen with a Chinese path, timeline, WAV export, Piano Roll/Mixer/Plugin pages, and confirm the one-second tone on real audio hardware",
   "formal_candidate": false,
   "decision_requests": []
 }
