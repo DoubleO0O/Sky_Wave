@@ -15,3 +15,15 @@ Windows x64 中文专业音频/MIDI 宿主（Rust）。
 ## 当前状态
 
 查看 `ops/RUN-STATE.json` 与 `docs/ROADMAP.md`。
+
+## 当前可运行版本
+
+当前交付的是键盘驱动的命令行壳，不是 Windows 桌面界面。运行：
+
+```sh
+cargo run -p host-app --offline
+```
+
+启动后输入 `help` 查看命令。可以新建或打开工程、查看轨道与时间线片段、保存并重新打开工程，以及导出内置的确定性 440 Hz 单声道 WAV。路径含空格时请加双引号。
+
+真实设备播放、外部音频导入、插件音频处理和交叉淡化尚未实现；`play` 会显示明确的设备不可用错误。当前内存渲染导出上限为 10 分钟。Windows 原生界面的阻塞说明见 `docs/M6-UI-BLOCKER.md`。
