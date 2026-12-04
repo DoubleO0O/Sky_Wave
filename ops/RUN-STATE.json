@@ -6,8 +6,8 @@
   "executor": "Codex CLI",
   "root": "D:\\Studio\\Maustudio",
   "started_at": "2026-11-28T08:49:48.3117868+08:00",
-  "updated_at": "2026-12-04T00:18:32+08:00",
-  "current_task": "m6-desktop-ui",
+  "updated_at": "2026-12-04T18:20:57+08:00",
+  "current_task": "m6-desktop-runtime-verification",
   "completed_tasks": [
     "bootstrap",
     "m0-audio-project",
@@ -18,11 +18,11 @@
     "m5-vst3-boundary"
   ],
   "blocked_tasks": [
-    "m6-native-windows-ui"
+    "m6-native-windows-runtime-verification"
   ],
-  "last_commit": "ae7eca8",
-  "last_verification": "M6 CLI fallback PASS; cargo fmt --all -- --check PASS; cargo test --workspace --offline PASS; cargo build --workspace --offline PASS; cargo check --workspace --target x86_64-pc-windows-msvc --offline PASS; git diff --check PASS",
-  "next_action": "resolve:m6-native-windows-ui: build and exercise the native shell with a Windows SDK, supported GUI binding, and Windows desktop session",
+  "last_commit": "2c892314832ea61fb6213b30b36f24f16a0b4709",
+  "last_verification": "Windows hosted workflow 47314808004 PASS: format, workspace tests, Windows build, release host-app.exe, artifact upload. Local cargo fmt, cargo test, cargo build, Windows x64 cargo check --all-targets, and git diff --check PASS. Native UI/audio device behavior still needs a Windows desktop check.",
+  "next_action": "manual: download the 7-day Windows x64 artifact; exercise create/open/save/reopen with a Chinese path, timeline, WAV export, and confirm the one-second tone on real audio hardware",
   "formal_candidate": false,
   "decision_requests": []
 }
