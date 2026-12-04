@@ -6,6 +6,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(windows)]
+mod windows_ui;
+
+#[cfg(windows)]
+pub use windows_ui::run as run_windows_ui;
+
 const EXAMPLE_SAMPLE_RATE: u32 = 48_000;
 const EXAMPLE_SOURCE: &str = "builtin:example-440hz";
 const EXAMPLE_CLIP_FRAMES: usize = EXAMPLE_SAMPLE_RATE as usize;
